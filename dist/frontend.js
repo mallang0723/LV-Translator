@@ -1,4 +1,4 @@
-// st_translator 0.5.12-v2
+// st_translator 0.5.12
 
 // src/uuid.ts
 function newId(ctx) {
