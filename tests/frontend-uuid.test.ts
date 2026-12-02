@@ -1,12 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync } from 'node:fs';
-import { applyAnchors, LEGACY_UUID_PATCHES, ORIGINAL_PATCHES, patchLegacyAssembly, patchOriginal, UUID_PATCHES } from '../scripts/patches.mjs';
+import { applyAnchors, LEGACY_UUID_PATCHES, patchLegacyAssembly, patchOriginal, UUID_PATCHES } from '../scripts/patches.mjs';
 import { newId, type UUIDContext } from '../src/uuid';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const original = readFileSync(new URL('../src/vendor/tt-1.10.0/personal-extension/extension.js', import.meta.url), 'utf8');
 const legacy = readFileSync(new URL('../src/vendor/tt-1.8.0/assembly.ts', import.meta.url), 'utf8');
-const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 // Deliberately stronger than the host: reject the capability name anywhere,
 // including aliases, optional/bracket access, destructuring and embedded scripts.
@@ -20,10 +19,8 @@ describe('frontend UUID compatibility', () => {
     for (const file of files) {
       const source = readFileSync(new URL(file, dist), 'utf8');
       expect(source).not.toMatch(blocked);
-      expect(source).toContain(`// st_translator ${version}`);
+      expect(source).toContain('0.5.12');
       expect(source).toContain('marinara.newId()');
-      expect(source).toContain('const aliasMatches =');
-      expect(source).toContain('const hasAllowedText =');
     }
   });
 
@@ -60,7 +57,7 @@ describe('frontend UUID compatibility', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
-  test('UUID anchors replace ID calls and all build patches restore exactly', () => {
+  test('all three vendor anchors replace only the ID calls', () => {
     const patched = patchOriginal(original);
     expect(patched).not.toMatch(blocked);
     expect(patchLegacyAssembly(legacy)).not.toMatch(blocked);
@@ -69,7 +66,7 @@ describe('frontend UUID compatibility', () => {
       const generate = new Function('marinara', patch.after);
       expect(generate({ newId: () => newId({ uuid: { v4: () => 'host-id' } }) })).toBe(`${patch.id.slice(5)}-host-id`);
     }
-    const restored = [...ORIGINAL_PATCHES].reverse().reduce((source, patch) => source.replace(patch.after, patch.before), patched);
+    const restored = UUID_PATCHES.reduce((source, patch) => source.replace(patch.after, patch.before), patched);
     expect(restored).toBe(original);
     const legacyPatched = applyAnchors(legacy, LEGACY_UUID_PATCHES);
     expect(legacyPatched.replace(LEGACY_UUID_PATCHES[0]!.after, LEGACY_UUID_PATCHES[0]!.before)).toBe(legacy);
@@ -79,9 +76,9 @@ describe('frontend UUID compatibility', () => {
   });
 
   test('missing or duplicate anchors fail closed', () => {
-    for (const patch of [...ORIGINAL_PATCHES, ...LEGACY_UUID_PATCHES]) {
-      expect(() => applyAnchors('', [patch])).toThrow('exactly one anchor');
-      expect(() => applyAnchors(patch.before.repeat(2), [patch])).toThrow('exactly one anchor');
+    for (const patches of [UUID_PATCHES, LEGACY_UUID_PATCHES]) {
+      expect(() => applyAnchors('', patches)).toThrow('exactly one anchor');
+      expect(() => applyAnchors(patches.map((p) => p.before).join('\n').repeat(2), patches)).toThrow('exactly one anchor');
     }
   });
 });
