@@ -219,7 +219,10 @@ function makeRegexActionForwarder(watchers: Map<View, () => void>) {
 const EXAMPLES: Record<string, string> = { '원문 (예: Marinara)': '원문 (예: Lumiverse)', '번역 (예: 마리나라)': '번역 (예: 루미버스)' };
 
 function swapExamples(root: ParentNode, swapped: Map<HTMLInputElement, string>): void {
-  for (const input of Array.from(root.querySelectorAll<HTMLInputElement>('input[data-pair="a"], input[data-pair="b"]'))) {
+  const selector = 'input[data-pair="a"], input[data-pair="b"]';
+  const inputs = Array.from(root.querySelectorAll<HTMLInputElement>(selector));
+  if (root instanceof HTMLInputElement && root.matches(selector)) inputs.unshift(root);
+  for (const input of inputs) {
     const next = EXAMPLES[input.getAttribute('placeholder') ?? ''];
     if (!next) continue;
     swapped.set(input, input.placeholder);
@@ -608,7 +611,16 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
       scan();
     }, 60);
   };
-  const observer = new MutationObserver(queue);
+  const observer = new MutationObserver((records) => {
+    if (destroyed) return;
+    // Observer microtasks run before paint; the debounced scan would expose the original examples first.
+    for (const record of records) {
+      for (const node of Array.from(record.addedNodes)) {
+        if (node instanceof Element && root.contains(node)) swapExamples(node, swapped);
+      }
+    }
+    queue();
+  });
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
   scan();
   const noticeTimers = new Map<string, ReturnType<typeof setTimeout>>();

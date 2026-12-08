@@ -3,6 +3,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { applyAnchors, LEGACY_UUID_PATCHES, patchLegacyAssembly, patchOriginal, UUID_PATCHES } from '../scripts/patches.mjs';
 import { newId, type UUIDContext } from '../src/uuid';
 
+const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const original = readFileSync(new URL('../src/vendor/tt-1.10.0/personal-extension/extension.js', import.meta.url), 'utf8');
 const legacy = readFileSync(new URL('../src/vendor/tt-1.8.0/assembly.ts', import.meta.url), 'utf8');
@@ -19,7 +20,7 @@ describe('frontend UUID compatibility', () => {
     for (const file of files) {
       const source = readFileSync(new URL(file, dist), 'utf8');
       expect(source).not.toMatch(blocked);
-      expect(source).toContain('0.5.12');
+      expect(source).toContain(`// st_translator ${version}\n`);
       expect(source).toContain('marinara.newId()');
     }
   });

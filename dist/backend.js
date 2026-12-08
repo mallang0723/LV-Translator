@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.5.12
+// st_translator 0.5.13-v2
 
 // src/adapter/host.ts
 function hostCaps(api) {

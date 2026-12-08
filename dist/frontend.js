@@ -1,4 +1,4 @@
-// st_translator 0.5.12
+// st_translator 0.5.13-v2
 
 // src/uuid.ts
 function newId(ctx) {
@@ -8858,7 +8858,11 @@ function makeRegexActionForwarder(watchers) {
 }
 var EXAMPLES = { "원문 (예: Marinara)": "원문 (예: Lumiverse)", "번역 (예: 마리나라)": "번역 (예: 루미버스)" };
 function swapExamples(root, swapped) {
-  for (const input of Array.from(root.querySelectorAll('input[data-pair="a"], input[data-pair="b"]'))) {
+  const selector = 'input[data-pair="a"], input[data-pair="b"]';
+  const inputs = Array.from(root.querySelectorAll(selector));
+  if (root instanceof HTMLInputElement && root.matches(selector))
+    inputs.unshift(root);
+  for (const input of inputs) {
     const next = EXAMPLES[input.getAttribute("placeholder") ?? ""];
     if (!next)
       continue;
@@ -9200,7 +9204,17 @@ function startDomBridge(root = document, options = {}) {
       scan();
     }, 60);
   };
-  const observer = new MutationObserver(queue);
+  const observer = new MutationObserver((records) => {
+    if (destroyed)
+      return;
+    for (const record of records) {
+      for (const node of Array.from(record.addedNodes)) {
+        if (node instanceof Element && root.contains(node))
+          swapExamples(node, swapped);
+      }
+    }
+    queue();
+  });
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
   scan();
   const noticeTimers = new Map;
