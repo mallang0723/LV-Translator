@@ -51,6 +51,32 @@ function formFixture() {
 }
 const tick = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 
+test('4단계 설정 점검은 클릭 때만 실행하고 수치·사유를 글자로 표시, 방 이동 응답 폐기', async () => {
+  const f = formFixture(); let room = 'room', enabled = true, calls = 0, release!: () => void;
+  const repo = new SettingsRepository({ getJson: async () => null, setJson: async () => { throw new Error('쓰기 금지'); } });
+  let gate = Promise.resolve();
+  const form = mountRebuildForm(f.doc.body as any, { enabled: () => enabled, room: () => room, edit() {}, confirmDelete: async () => false,
+    call: async () => ensureRoom(await repo.read(), room),
+    async audit(chat) { calls++; expect(chat).toBe('room'); await gate; return { counts: { inherited: 1, partial: 2, preserved: 3, conflict: 4 },
+      rows: [{ messageId: '<img>', swipeIndex: 0, kind: 'preserved', reasons: ['원문 일치 불명'] }] }; },
+  });
+  const q = (s: string): any => f.form.querySelector(s);
+  try {
+    form.refresh(); await tick(); expect(calls).toBe(0);
+    await q('[data-rebuild-audit]').handlers.get('click')();
+    expect(calls).toBe(1);
+    const output = q('[data-rebuild-audit-report]');
+    expect(output.querySelector('p').textContent).toBe('승계 1 / 부분 2 / 보존 3 / 충돌 4');
+    expect(output.querySelector('li').textContent).toContain('<img> · 스와이프 1: 옛 형식 보존');
+    expect(output.querySelector('img')).toBeNull();
+    gate = new Promise<void>(r => { release = r; });
+    const pending = q('[data-rebuild-audit]').handlers.get('click')();
+    room = 'other'; form.refresh(); release(); await pending; await tick();
+    expect(output.textContent).toBe('');
+    enabled = false; form.refresh(); expect(q('[data-rebuild-audit]')).toBeNull();
+  } finally { form.stop(); f.close(); }
+});
+
 test('3-3 실제 설정 바인딩: 불러오기 클릭·입력칸·선택·방 전환·OFF 복원, 스캔 자리 유지', async () => {
   const f = formFixture(); let enabled = true, room = 'room';
   const files: Record<string, any> = {};

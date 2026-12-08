@@ -85,6 +85,7 @@ export function createRenderWatch(options: { invalidate?: (vars: string[]) => vo
       if (!entry) return '';
       const { view } = entry;
       if (view.translating) return '번역 중…';
+      if (view.legacyPreserved) return view.status;
       if (view.attempted === false) return '';
       if (view.original) return '';
       return !view.assessment.complete ? `${view.status} · ${view.assessment.retained ? '다시 시도' : '이어서 번역'}` : view.rendered ? '번역 완료 (시험용)' :

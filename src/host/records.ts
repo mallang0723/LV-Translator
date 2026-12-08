@@ -8,7 +8,7 @@ export interface Message {
 }
 export interface Identity { hash: string; date?: number }
 export interface Saved { identity: Identity; record: RecordV1; view?: 'original'; cancelled?: boolean; cards?: Record<string, string> }
-export interface Records { version: 1; entries: Saved[] }
+export interface Records { version: 1; entries: Saved[]; migrations?: import('./migration').MigrationMark[] }
 /** Identical text/date swipes share a record. Source bytes are kept only in the record. */
 export function identify(message: Message, index = message.swipeIndex ?? 0): Identity | null {
   const source = (message.swipes?.length ? message.swipes : [message.content])[index];
@@ -26,7 +26,10 @@ export function recordsFrom(message: Message): Records {
   if (!value) return { version: 1, entries: [] };
   if (value.version !== 1 || !Array.isArray(value.entries) || value.entries.some(e =>
     !e?.identity || !e.record || e.record.version !== 1 || typeof e.record.source !== 'string' ||
-    typeof e.record.signature !== 'string' || !e.record.outcomes || typeof e.record.outcomes !== 'object')) {
+    typeof e.record.signature !== 'string' || !e.record.outcomes || typeof e.record.outcomes !== 'object') ||
+    (value.migrations !== undefined && (!Array.isArray(value.migrations) || value.migrations.some(m =>
+      !m?.identity || typeof m.identity.hash !== 'string' || typeof m.stamp !== 'string' ||
+      !['inherited', 'partial', 'preserved', 'conflict', 'none'].includes(m.kind) || !Array.isArray(m.reasons) || m.reasons.some(r => typeof r !== 'string'))))) {
     throw new Error('번역 기록 형식을 확인해 주세요. 기존 기록은 보존했습니다.');
   }
   const copy = structuredClone(value);

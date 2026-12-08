@@ -6,6 +6,7 @@ import { identify, sameIdentity, readRecord, upsertRecord, recordsFrom, stillExi
 import { translateCard, type CardDictionary } from './card-translation';
 import { rewriteSource } from './source-edit';
 import { newRecord } from '../core/engine';
+import { hasLegacy, migrateLegacy, migrationStamp, type MigrationResult } from './migration';
 
 export interface HostPort {
   /** Logical lookup, backed by a bounded tail cache on Spindle. */
@@ -13,11 +14,11 @@ export interface HostPort {
   peek?(chatId: string, messageId: string, userId?: string): Message | null;
   observe?(message: Message, userId?: string): void;
   forget?(chatId: string, messageId: string, userId?: string): void;
-  writeRecordKey(chatId: string, messageId: string, key: typeof RECORD_KEY, value: Records, userId?: string): Promise<void>;
+  writeRecordKey(chatId: string, messageId: string, key: typeof RECORD_KEY, value: Records, userId?: string, expected?: Message): Promise<void>;
   writeSource?(chat: string, id: string, expected: Message, next: Message, uid?: string, signal?: AbortSignal): Promise<Message>;
   complete(request: Request, signal?: AbortSignal, userId?: string, chatId?: string): Promise<Completion>;
 }
-export interface View extends Display { messageId: string; chatId: string; source: string; userId?: string; rendered?: boolean; attempted?: boolean; translating?: boolean; original?: boolean; revision?: string; cards?: CardDictionary; cardTranslating?: boolean; cancelled?: boolean }
+export interface View extends Display { messageId: string; chatId: string; source: string; userId?: string; rendered?: boolean; attempted?: boolean; translating?: boolean; original?: boolean; revision?: string; cards?: CardDictionary; cardTranslating?: boolean; cancelled?: boolean; legacyPreserved?: boolean }
 export interface Editor { token: string; rows: Array<{ id: string; source: string; text: string; edited: boolean; readOnly?: boolean; reason?: string; previewed?: boolean }> }
 const keyFor = (chat: string, id: string, uid?: string) => JSON.stringify([uid, chat, id]);
 export class TranslationHost {
@@ -28,12 +29,15 @@ export class TranslationHost {
   private cardJobs = new Map<string, Promise<View>>();
   private cache = new Map<string, Message>();
   private renders = new Map<string, { stamp: string; view: View }>();
+  private migrations = new Map<string, Promise<void>>();
+  private migrationChecks = new Map<string, { stamp: string; result: MigrationResult }>();
   constructor(private readonly port: HostPort, private readonly present?: (view: View) => void) {}
   observe(message: Message, uid?: string) {
     this.cache.set(keyFor(message.chatId, message.id, uid), structuredClone(message));
     this.port.observe?.(message, uid);
   }
   forget(chat: string, id: string, uid?: string) {
+    this.migrationChecks.delete(keyFor(chat, id, uid));
     this.renders.delete(keyFor(chat, id, uid));
     this.cache.delete(keyFor(chat, id, uid)); this.port.forget?.(chat, id, uid);
   }
@@ -51,6 +55,43 @@ export class TranslationHost {
   private current(chat: string, id: string, uid?: string) {
     return this.port.peek ? this.port.peek(chat, id, uid) : this.cache.get(keyFor(chat, id, uid));
   }
+  awaitingLegacy(chat: string, id: string, uid?: string): boolean {
+    const message = this.current(chat, id, uid), identity = message && identify(message);
+    return !!message && hasLegacy(message) && (!identity || !readRecord(message, identity));
+  }
+  /** Called only from enabled render, using the existing single-message cache. */
+  async migrateForRender(chat: string, id: string, settings: Settings, uid?: string, enabled: () => Promise<boolean> = async () => true): Promise<void> {
+    const key = keyFor(chat, id, uid);
+    const pending = this.migrations.get(key); if (pending) return pending;
+    if (this.jobs.has(key) || this.cardJobs.has(key) || this.actions.has(key)) return;
+    const task = Promise.resolve().then(async () => {
+      const message = this.current(chat, id, uid); if (!message || message.isUser) return;
+      const stamp = migrationStamp(message, settings);
+      if (this.migrationChecks.get(key)?.stamp === stamp) return;
+      const identity = identify(message); if (!identity) return;
+      // Already-existing records need no new write, including records of an older schema.
+      let records;
+      try { records = recordsFrom(message); } catch { return; }
+      const mark = records.migrations?.find(m => sameIdentity(m.identity, identity) && m.stamp === stamp);
+      if (mark) { this.migrationChecks.set(key, { stamp, result: mark }); return; }
+      const result = migrateLegacy(message, settings);
+      if (result.kind === 'none' || result.kind === 'conflict') { this.migrationChecks.set(key, { stamp, result }); return; }
+      const recordsStamp = JSON.stringify(message.metadata[RECORD_KEY]);
+      if (!(await enabled())) return;
+      const current = this.current(chat, id, uid);
+      if (!current || migrationStamp(current, settings) !== stamp ||
+        JSON.stringify(current.metadata[RECORD_KEY]) !== recordsStamp) return;
+      const value = result.record ? upsertRecord(current, identity, result.record) : recordsFrom(current);
+      value.migrations = [...(value.migrations ?? []).filter(m => stillExists(current, m.identity) && !sameIdentity(m.identity, identity)),
+        { identity, stamp, kind: result.kind, reasons: result.reasons }];
+      await this.port.writeRecordKey(chat, id, RECORD_KEY, value, uid, structuredClone(current));
+      const latest = this.current(chat, id, uid);
+      if (latest) this.observe({ ...latest, metadata: { ...latest.metadata, [RECORD_KEY]: value } }, uid);
+      this.migrationChecks.set(key, { stamp, result });
+    });
+    this.migrations.set(key, task);
+    try { await task; } finally { if (this.migrations.get(key) === task) this.migrations.delete(key); }
+  }
   private async message(chatId: string, messageId: string, uid?: string): Promise<Message> {
     const message = await this.port.readById(chatId, messageId, uid);
     if (!message || message.id !== messageId || message.chatId !== chatId) throw new Error('메시지를 찾지 못했습니다. 설정의 끝 메시지 조회 개수를 늘려 주세요.');
@@ -66,6 +107,7 @@ export class TranslationHost {
   }
   async cancel(chat: string, id: string, settings: Settings, mode: DisplayMode = 'translation', uid?: string): Promise<View> {
     const key = keyFor(chat, id, uid);
+    await this.migrations.get(key);
     const current = this.current(chat, id, uid);
     if (current) this.cancelled.set(key, JSON.stringify([identify(current), current.content]));
     for (const abort of this.controllers.get(key) ?? []) abort.abort();
@@ -85,12 +127,14 @@ export class TranslationHost {
     const original = !!identity && recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity))?.view === 'original';
     const cards = identity ? recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity) && e.record.source === message.content)?.cards : undefined;
     const display = compose(plan, record, mode, settingsSignature(settings), renderContent);
+    const legacyPreserved = !record && this.migrationChecks.get(keyFor(message.chatId, message.id, uid))?.result.kind === 'preserved';
     return { chatId: message.chatId, messageId: message.id, source: message.content, rendered: renderContent !== undefined,
       cancelled: this.cancelled.get(keyFor(message.chatId, message.id, uid)) === JSON.stringify([identity, message.content]) || !!identity && recordsFrom(message).entries.some(e => sameIdentity(e.identity, identity) && e.cancelled),
       attempted: !!record, translating: this.jobs.has(keyFor(message.chatId, message.id, uid)) || this.cardJobs.has(keyFor(message.chatId, message.id, uid)),
       cardTranslating: this.cardJobs.has(keyFor(message.chatId, message.id, uid)), cards,
       ...(uid ? { userId: uid } : {}), ...display, original, revision: JSON.stringify([identity, record?.outcomes, mode, original, cards]),
-      ...(original ? { content: renderContent ?? message.content } : {}) };
+      ...(original ? { content: renderContent ?? message.content } : {}),
+      ...(legacyPreserved ? { legacyPreserved: true, status: '이전 번역 있음(옛 형식) · 새로 번역을 눌러 주세요.' } : {}) };
   }
   cached(chatId: string, messageId: string, settings: Settings, mode: DisplayMode = 'translation', uid?: string, renderContent?: string): View | undefined {
     const message = this.current(chatId, messageId, uid);
@@ -121,7 +165,7 @@ export class TranslationHost {
     if (!automatic) this.cancelled.delete(key);
     const control = this.controller(key, signal); signal = control.signal;
     const prior = this.jobs.get(key);
-    const next = Promise.all([prior?.catch(() => undefined), this.cardJobs.get(key)?.catch(() => undefined)]).then(async () => {
+    const next = Promise.all([this.migrations.get(key), prior?.catch(() => undefined), this.cardJobs.get(key)?.catch(() => undefined)]).then(async () => {
       const message = await this.message(chatId, messageId, uid), identity = identify(message);
       if (automatic && this.view(message, settings, mode, uid).cancelled) return { ...this.view(message, settings, mode, uid), translating: false };
       if (message.isUser && settings.direction !== 'outgoing') throw new Error('시험용 응답 번역은 AI 메시지만 처리합니다.');
@@ -161,7 +205,7 @@ export class TranslationHost {
     allowed: () => Promise<boolean>, uid?: string): Promise<View> {
     const key = keyFor(chat, id, uid), prior = this.cardJobs.get(key), body = this.jobs.get(key);
     const control = this.controller(key);
-    const task = Promise.all([prior?.catch(() => undefined), body?.catch(() => undefined)]).then(async () => {
+    const task = Promise.all([this.migrations.get(key), prior?.catch(() => undefined), body?.catch(() => undefined)]).then(async () => {
       const message = await this.message(chat, id, uid), identity = identify(message);
       if (!identity || message.content !== source || !(await allowed())) throw new Error('카드 번역 조건이 바뀌었습니다.');
       const valid = async () => {
@@ -202,6 +246,7 @@ export class TranslationHost {
   // Ordinary actions and the record editor share the same source identity.
   async action(chat: string, id: string, action: 'primary' | 'continue' | 'retranslate' | 'clear', settings: Settings, mode: DisplayMode = 'translation', uid?: string): Promise<View> {
     const key = keyFor(chat, id, uid);
+    await this.migrations.get(key);
     if (this.jobs.has(key) || this.cardJobs.has(key) || this.actions.has(key)) throw new Error('번역 중…');
     this.actions.add(key);
     try {
@@ -256,6 +301,7 @@ export class TranslationHost {
   }
   async edit(chat: string, id: string, token: string, edits: Record<string, string>, settings: Settings, mode: DisplayMode, uid?: string, options: { ai?: Record<string, string>; syncSource?: boolean; signal?: AbortSignal } = {}): Promise<View> {
     const key = keyFor(chat, id, uid);
+    await this.migrations.get(key);
     if (this.actions.has(key)) throw new Error('저장 또는 번역 중…');
     this.actions.add(key);
     try { return await this.editUnlocked(chat, id, token, edits, settings, mode, uid, options); }

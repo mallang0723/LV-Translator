@@ -25,9 +25,11 @@ export function createTrialAction(body: Element, row: Element, neighbor: HTMLBut
   Object.assign(status.style, { width: '100%', maxWidth: '100%', minWidth: '0', boxSizing: 'border-box',
     overflowWrap: 'anywhere', whiteSpace: 'normal', fontSize: '0.75rem', margin: '0.25rem 0' });
   const cancel = doc.createElement('button'); cancel.type = 'button'; cancel.textContent = '취소'; cancel.setAttribute('data-rebuild-cancel', '');
+  const migrate = doc.createElement('button'); migrate.type = 'button'; migrate.textContent = '새로 번역'; migrate.setAttribute('data-rebuild-migrate', '');
+  migrate.addEventListener('click', () => { if (!migrate.disabled) button.click(); });
   cancel.addEventListener('click', async () => { if (cancel.disabled) return; cancelling = true; cancel.disabled = true; try { await actions?.run('cancel'); } finally { cancelling = false; paint(latestLabel); } });
   const statusText = actions ? doc.createElement('span') : status;
-  if (actions) { cancel.style.marginInlineStart = '0.5rem'; status.append(statusText, cancel); }
+  if (actions) { cancel.style.marginInlineStart = '0.5rem'; status.append(statusText, cancel, migrate); }
   const bar = actions ? doc.createElement('div') : undefined;
   if (bar) {
     bar.setAttribute('data-rebuild-bar', ''); bar.className = 'ptx-bar'; bar.setAttribute('translate', 'no');
@@ -58,6 +60,7 @@ export function createTrialAction(body: Element, row: Element, neighbor: HTMLBut
   const paint = (label: string) => {
     latestLabel = label;
     const view = actions?.view();
+    write(migrate, 'hidden', !view?.legacyPreserved); write(migrate, 'disabled', pending || !!view?.translating);
     const busy = pending || !!view?.translating;
     write(button, 'disabled', busy);
     write(cancel, 'hidden', !view?.translating); write(cancel, 'disabled', cancelling || !view?.translating);

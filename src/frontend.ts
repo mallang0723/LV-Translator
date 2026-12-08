@@ -567,6 +567,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
 
   const rebuildForm = mountRebuildForm(settingsHost.element, {
+    audit: room => call<import('./host/migration').MigrationReport>('rebuild.migration.audit', [room]),
     enabled: () => store?.rebuildTrial === true,
     room: () => chatId ?? '',
     call: (op, args) => call<EngineSettings>(op, args),

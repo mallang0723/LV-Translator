@@ -2,6 +2,7 @@ import { roomFields, type GuideStore, type Guides } from '../core/guides';
 import type { EngineSettings } from '../host/settings';
 import { parseRules } from '../core/rules';
 import { newId } from '../uuid';
+import { MIGRATION_LABELS, type MigrationReport } from '../host/migration';
 
 export function paintGuideFields(form: HTMLElement, store: GuideStore, room: string) {
   const values = roomFields(store, room).values;
@@ -26,6 +27,7 @@ export interface RebuildFormHost {
   enabled(): boolean;
   room(): string;
   call(op: string, args: unknown[]): Promise<EngineSettings>;
+  audit?(room: string): Promise<MigrationReport>;
   edit(set: { id: string; name: string; glossary: string; context: string; voice: string }, save: (set: any) => Promise<void>): void;
   confirmDelete(name: string): Promise<boolean>;
 }
@@ -98,7 +100,35 @@ export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
           <label>대사 지침<textarea rows="3" data-rebuild-guide="voice"></textarea></label>
           <h5>번역하지 않을 부분</h5><label>제외 규칙 (한 줄에 하나)<textarea rows="6" data-rebuild-rules></textarea></label>
           <p>html (항상 적용), code, thinking, decoration, macro, illustration, paired-dialogue, &lt;태그&gt;, /정규식/, 시작 ... 끝</p>
-          <p role="status" data-rebuild-note></p>`;
+          <p role="status" data-rebuild-note></p>
+          <h5>새 번역 엔진 · 옛 기록</h5>
+          <p>현재 방의 최근 메시지만 저장된 조회 개수 설정으로 점검합니다. 기록을 쓰지 않습니다.</p>
+          <button type="button" data-rebuild-audit>옛 번역 기록 점검</button>
+          <div role="status" data-rebuild-audit-report></div>`;
+        const auditButton = section.querySelector<HTMLButtonElement>('[data-rebuild-audit]')!;
+        auditButton.addEventListener('click', async () => {
+          if (!host.audit || !host.enabled() || auditButton.disabled) return;
+          const room = host.room(), output = section.querySelector<HTMLElement>('[data-rebuild-audit-report]')!;
+          if (!room) { output.textContent = '현재 방을 선택해 주세요.'; return; }
+          auditButton.disabled = true; output.textContent = '점검 중…';
+          try {
+            const report = await host.audit(room);
+            if (stopped || !host.enabled() || host.room() !== room) return;
+            output.replaceChildren();
+            const summary = document.createElement('p');
+            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 충돌 ${report.counts.conflict}`;
+            output.append(summary);
+            const list = document.createElement('ol');
+            for (const row of report.rows) {
+              const item = document.createElement('li');
+              item.textContent = `${row.messageId} · 스와이프 ${row.swipeIndex + 1}: ${MIGRATION_LABELS[row.kind]} — ${row.reasons.join(' ')}`;
+              list.append(item);
+            }
+            output.append(list);
+            if (!report.rows.length) output.append(document.createTextNode('조회 범위에 메시지가 없습니다.'));
+          } catch { if (host.room() === room && host.enabled()) output.textContent = '옛 기록을 점검하지 못했습니다. 다시 눌러 주세요.'; }
+          finally { auditButton.disabled = false; }
+        });
         for (const input of Array.from(section.querySelectorAll<HTMLElement>('textarea, select'))) Object.assign(input.style, { display: 'block', width: '100%', boxSizing: 'border-box' });
         form.querySelector('.tpg-savebar')!.before(section);
         section.addEventListener('input', () => { states.get(form)!.dirty = true; });
@@ -120,7 +150,7 @@ export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
         });
       }
       const state = states.get(form)!;
-      if (state.room !== host.room()) { state.room = host.room(); state.value = undefined; state.dirty = false; }
+      if (state.room !== host.room()) { state.room = host.room(); state.value = undefined; state.dirty = false; form.querySelector('[data-rebuild-audit-report]')!.textContent = ''; }
       if (!state.value && !state.loading) {
         state.loading = true; const room = state.room, request = ++state.request, before = draft(form);
         void host.call('rebuild.settings.get', [room]).then(v => { if (states.get(form) === state && state.room === room && host.room() === room && state.request === request && host.enabled() && !stopped) paint(form, v, room, before !== draft(form)); })

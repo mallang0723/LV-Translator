@@ -138,7 +138,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.6.0-v12';
+const SELF_VERSION = '0.6.0-v13';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -280,6 +280,7 @@ async function projectionFor(uid: Uid, chatId: string) {
 
 /** Brings `pub` in line with the message's current content after a swipe or an edit, when that changes anything. */
 async function refreshPub(uid: Uid, chatId: string, raw: { id?: string; content?: string; swipe_id?: number; metadata?: Record<string, unknown>; extra?: Record<string, unknown> }): Promise<void> {
+  if ((await loadStore(uid)).rebuildTrial) return;
   if (!raw.id || typeof raw.content !== 'string') return;
   const meta = raw.metadata ?? (isObject(raw.extra?.spindle_metadata) ? (raw.extra!.spindle_metadata as Record<string, unknown>) : undefined);
   const st = isObject(meta?.[METADATA_KEY]) ? (meta![METADATA_KEY] as Record<string, unknown>) : null;
@@ -303,6 +304,7 @@ async function refreshPub(uid: Uid, chatId: string, raw: { id?: string; content?
  * An event delivered twice (or late) must not shift again: the deletes already applied are kept in our own metadata key.
  */
 async function realignAfterDelete(uid: Uid, chatId: string, raw: Record<string, any>, deleted: unknown): Promise<void> {
+  if ((await loadStore(uid)).rebuildTrial) return;
   if (!raw.id || !Number.isInteger(deleted) || !Array.isArray(raw.swipes) || raw.swipes.some((s: unknown) => typeof s !== 'string')) return;
   const mark = deleteMark(deleted as number, raw.swipes);
   // The event's copy of the message is a snapshot: a duplicate carries the same old one. What is stored now decides.
@@ -407,6 +409,14 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
         if (!(await loadStore(uid)).rebuildTrial) throw new Error('번역 설정이 바뀌어 원문을 유지했습니다.');
         reply({ ok: true, data: text });
       } finally { emuAborts.delete(msg.id); }
+      return;
+    }
+    if (msg.op === 'rebuild.migration.audit') {
+      if (!(await loadStore(uid)).rebuildTrial) throw new Error('시험용 새 코어가 꺼져 있습니다.');
+      const room = String(msg.args[0] ?? '');
+      if (!room) throw new Error('현재 방을 선택해 주세요.');
+      const { auditLegacy } = await import('./host/migration');
+      reply({ ok: true, data: await auditLegacy(trial().port, room, await trialSettings(room, uid), uid) });
       return;
     }
     if (msg.op.startsWith('rebuild.settings.')) {
@@ -584,7 +594,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       return;
     }
     const bridge = createEmuBridge({
-      host: trialRuntime ? { ...spindle, chat: { ...spindle.chat, updateMessage: (chat: string, id: string, patch: Record<string, unknown>) => legacyUpdate(uid, chat, id, patch) } } as unknown as EmuHost : spindle as unknown as EmuHost,
+      host: { ...spindle, chat: { ...spindle.chat, updateMessage: (chat: string, id: string, patch: Record<string, unknown>) => legacyUpdate(uid, chat, id, patch) } } as unknown as EmuHost,
       uid,
       metadataPatch: hostCaps(spindle).metadataPatch,
       signalFor: (id) => emuAborts.get(id)?.signal,
@@ -604,6 +614,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       projection: (chatId) => projectionFor(uid, chatId),
       async legacy(chatId) {
         const store = await loadStore(uid);
+        if (store.rebuildTrial) return null;
         const cfg = (await readTtConfig(uid)).config;
         return { settings: settingsFor(store, chatId), kept: keptTagNames(cfg?.paragraph?.keepTags, store.excludeThinking) };
       },
@@ -730,6 +741,8 @@ spindle.onFrontendMessage((payload, userId) => {
 // Trial binding: all work is gated by the saved per-user switch (default false).
 let trialRuntime: { port: ReturnType<typeof spindlePort>; service: TranslationHost; runtime: ReturnType<typeof attachRuntime> } | undefined;
 async function legacyUpdate(uid: Uid, chat: string, id: string, patch: Record<string, unknown>) {
+  // Includes delayed vendor saves and repair-on-read. ON owns only the new namespace.
+  if ((await loadStore(uid)).rebuildTrial) throw new Error('새 엔진에서는 옛 번역 기록을 변경하지 않습니다.');
   if (trialRuntime) return trialRuntime.port.writeLegacy(chat, id, patch, uid);
   await spindle.chat.updateMessage(chat, id, patch);
 }

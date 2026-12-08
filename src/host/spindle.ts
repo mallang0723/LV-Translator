@@ -19,7 +19,7 @@ export interface BindingOptions {
   notify(message: string): void;
 }
 /** Supported metadata merge + quiet generation; no invented capability or single-id API. */
-export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connections' | 'host'>, options: BindingOptions): HostPort & { prepare(chat: string, uid?: string): Promise<Message[]>; reset(uid?: string): void; writeLegacy(chat: string, id: string, patch: Record<string, unknown>, uid?: string): Promise<void> } {
+export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connections' | 'host'>, options: BindingOptions): HostPort & { recent(chat: string, uid?: string): Promise<Message[]>; prepare(chat: string, uid?: string): Promise<Message[]>; reset(uid?: string): void; writeLegacy(chat: string, id: string, patch: Record<string, unknown>, uid?: string): Promise<void> } {
   if (!/^\d+\.\d+\.\d+/.test(api.host?.lumiverseVersion ?? '')) options.notify('호스트 버전을 확인하지 못했습니다. 사용 가능한 기능으로 시도합니다.');
   const cache = new Map<string, Map<string, Message>>(), loads = new Map<string, Promise<void>>(), queues = new Map<string, Promise<void>>();
   const key = (chat: string, uid?: string) => JSON.stringify([uid ?? options.userId, chat]);
@@ -57,11 +57,16 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
       }
       return port.peek!(chat, id, uid);
     },
-    async writeRecordKey(chatId, messageId, recordKey, value, uid) {
-      if (options.writeRecordKey) return options.writeRecordKey(chatId, messageId, recordKey, value, uid);
+    async writeRecordKey(chatId, messageId, recordKey, value, uid, expected) {
+      if (options.writeRecordKey) return options.writeRecordKey(chatId, messageId, recordKey, value, uid, expected);
       await enqueue(chatId, messageId, uid, async () => {
         const current = port.peek!(chatId, messageId, uid);
         if (!current) throw new Error('저장할 메시지를 찾지 못했습니다.');
+        if (expected) {
+          const stamp = (m: Message) => JSON.stringify([m.content, m.swipes, m.swipeIndex, m.swipeDates,
+            m.metadata[RECORD_KEY], m.metadata.st_translator, m.metadata.st_translator_tt]);
+          if (stamp(current) !== stamp(expected)) throw new Error('이전 판정 뒤 원문이나 번역 기록이 바뀌어 저장하지 않았습니다.');
+        }
         const metadata = { ...current.metadata, [recordKey]: value };
         await api.chat.updateMessage(chatId, messageId, { metadata });
         observe({ ...(port.peek!(chatId, messageId, uid) ?? current), metadata }, uid);
@@ -102,6 +107,12 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
     },
   };
   return Object.assign(port, {
+    async recent(chat: string, uid?: string) {
+      const tail = typeof options.tail === 'function' ? await options.tail(uid) : options.tail ?? 20;
+      if (!Number.isSafeInteger(tail) || tail < 1) throw new Error('끝 메시지 조회 개수를 확인해 주세요.');
+      const read = api.chat.getMessages.bind(api.chat) as (chat: string, opts: { tail: number }) => Promise<unknown[]>;
+      return (await read(chat, { tail })).slice(-tail).flatMap(raw => { const row = normalizeMessage(raw, chat); return row ? [row] : []; });
+    },
     async prepare(chat: string, uid?: string) { await port.readById(chat, '', uid); return [...(cache.get(key(chat, uid))?.values() ?? [])]; },
     reset(uid?: string) { for (const k of cache.keys()) if (JSON.parse(k)[0] === (uid ?? options.userId ?? null)) cache.delete(k); },
     async writeLegacy(chat: string, id: string, patch: Record<string, unknown>, uid?: string) {
@@ -145,7 +156,11 @@ export function renderProcessor(service: TranslationHost, options: RuntimeOption
     // This processor also runs before DB writes. Never persist a translated display as source.
     if (ctx.origin !== 'render' || !ctx.messageId || ctx.isUser) return;
     if (!(await options.enabled(ctx.chatId, ctx.userId))) return;
-    const view = service.cached(ctx.chatId, ctx.messageId, await options.settings(ctx.chatId, ctx.userId), await options.mode(ctx.chatId, ctx.userId), ctx.userId, ctx.content);
+    const settings = await options.settings(ctx.chatId, ctx.userId);
+    try { await service.migrateForRender(ctx.chatId, ctx.messageId, settings, ctx.userId, () => options.enabled(ctx.chatId, ctx.userId)); }
+    catch { options.notify('옛 번역 기록을 승계하지 못했습니다. 옛 기록은 보존했으며 다음 표시 때 다시 시도합니다.'); }
+    if (!(await options.enabled(ctx.chatId, ctx.userId))) return;
+    const view = service.cached(ctx.chatId, ctx.messageId, settings, await options.mode(ctx.chatId, ctx.userId), ctx.userId, ctx.content);
     if (!view) return;
     options.present(view);
     return { content: view.content };
@@ -213,6 +228,8 @@ export function attachRuntime(api: Pick<SpindleAPI, 'on' | 'registerMessageConte
       if (!(await options.enabled(chat, uid)) || (options.automatic && !(await options.automatic(chat, uid)))) return;
       const settings = await (options.requestSettings ? options.requestSettings(chat, id, uid) : options.settings(chat, uid)), mode = await options.mode(chat, uid);
       const view = service.snapshot(chat, id, settings, mode, uid);
+      // Opening recovery waits for render migration; preserved records require a click.
+      if (service.awaitingLegacy(chat, id, uid)) return;
       if (view?.cancelled || view?.translating || view?.assessment.complete || view?.original) return;
       caughtUp.set(key, source);
       const abort = new AbortController(); active.set(key, abort); generationChats.set(key, scope);

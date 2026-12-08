@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v12
+// st_translator 0.6.0-v13
 
 // src/host-emu/rebuild-compare.ts
 var SYNC_SOURCE_PREF = "translation-presets-glossary-sync-source";
@@ -1366,361 +1366,6 @@ function newId(ctx) {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-// src/host-emu/rebuild-form.ts
-function paintGuideFields(form, store, room) {
-  const values = roomFields(store, room).values;
-  for (const key of ["glossary", "context", "voice"]) {
-    const input = form.querySelector(`[data-rebuild-guide="${key}"]`);
-    if (input)
-      input.value = values[key];
-  }
-  for (const [field, key] of [["glossary", "glossary"], ["freeContext", "context"], ["incomingVoicePrompt", "voice"]]) {
-    const input = form.querySelector(`[name="${field}"]`);
-    if (input)
-      input.value = values[key];
-  }
-  for (const key of ["freeContextEnabled", "incomingVoiceEnabled"]) {
-    const input = form.querySelector(`[name="${key}"]`);
-    if (input)
-      input.checked = values[key] !== false;
-    const block = form.querySelector(key === "incomingVoiceEnabled" ? "[data-tpg-incoming-voice]" : "[data-tpg-free-context]");
-    if (block)
-      block.hidden = values[key] === false;
-  }
-  form.dispatchEvent?.(new Event("change"));
-}
-function mountRebuildForm(root, host) {
-  const states = new WeakMap;
-  let stopped = false;
-  const hidden = new Map;
-  const conceal = (node) => {
-    if (node) {
-      if (!hidden.has(node))
-        hidden.set(node, node.hidden);
-      node.hidden = true;
-    }
-  };
-  const restore = () => {
-    for (const [node, was] of hidden)
-      node.hidden = was;
-    hidden.clear();
-  };
-  const fields = (form) => ({
-    glossary: form.querySelector('[data-rebuild-guide="glossary"]').value,
-    context: form.querySelector('[data-rebuild-guide="context"]').value,
-    voice: form.querySelector('[data-rebuild-guide="voice"]').value,
-    freeContextEnabled: form.elements.namedItem("freeContextEnabled")?.checked,
-    incomingVoiceEnabled: form.elements.namedItem("incomingVoiceEnabled")?.checked
-  });
-  const draft = (form) => JSON.stringify([fields(form), form.querySelector("[data-rebuild-rules]")?.value]);
-  function paint(form, value, room, preserve = false) {
-    const state = states.get(form);
-    if (!state)
-      return;
-    if (state.room !== room || host.room() !== room || !host.enabled() || stopped)
-      return;
-    state.value = value;
-    if (!preserve)
-      paintGuideFields(form, value.guides, room);
-    const select = form.querySelector("[data-rebuild-sets]");
-    const selected = select.value;
-    select.replaceChildren(new Option("없음", ""), ...value.guides.sets.map((s) => new Option(s.name, s.id)));
-    select.value = preserve ? selected : value.guides.rooms[room]?.setId ?? "";
-    if (!preserve)
-      form.querySelector("[data-rebuild-rules]").value = value.rules[room] ?? value.rules[""] ?? "";
-    const choice = form.querySelector("[data-rebuild-choice]");
-    choice.replaceChildren(...roomFields(value.guides, room).choices.map((c) => new Option(c === "original" ? "원래 값" : "적용값", c)));
-    choice.value = value.guides.rooms[room]?.selected ?? "original";
-    if (!preserve)
-      state.dirty = false;
-  }
-  async function request(form, op, args) {
-    const state = states.get(form), room = state.room, request = ++state.request, before = draft(form);
-    const status = form.querySelector("[data-rebuild-note]");
-    try {
-      const value = await host.call(op, [room, ...args]);
-      if (states.get(form) === state && state.request === request && state.room === room && host.room() === room && host.enabled() && !stopped) {
-        paint(form, value, room, op.endsWith(".set") || op.endsWith(".delete") || before !== draft(form));
-        status.textContent = "저장했습니다.";
-      }
-      return true;
-    } catch {
-      status.textContent = "설정을 저장하지 못했습니다. 입력값을 확인해 주세요.";
-      return false;
-    }
-  }
-  function scan() {
-    if (stopped)
-      return;
-    if (!host.enabled()) {
-      restore();
-      for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
-        form.querySelector("[data-rebuild-settings]")?.remove();
-        states.delete(form);
-      }
-      return;
-    }
-    for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
-      if (!form.querySelector("[data-lv-sections]"))
-        continue;
-      for (const selector of [
-        '[data-lv-section="exclude"]',
-        '[data-tpg-pairs="glossary"]',
-        '[data-tpg-add-row="glossary"]',
-        '[data-tpg-pairs="voice"]',
-        '[data-tpg-add-row="voice"]',
-        '[name="freeContext"]',
-        '[name="freeContextNote"]',
-        '[name="paraKeepTags"]',
-        '[name="paraRowConnectionId"]',
-        "[data-tpg-note-save]",
-        "[data-tpg-note-load]",
-        "[data-tpg-note-delete]",
-        "[data-tpg-upgrade]",
-        "[data-tpg-remove-legacy]",
-        "[data-tpg-upgrade-choice]"
-      ])
-        conceal(form.querySelector(selector));
-      const bundle = form.querySelector('[data-lv-section="bundle"]');
-      for (const child of Array.from(bundle?.children ?? []))
-        if (!child.matches('[data-lv-switch="asDefault"]'))
-          conceal(child);
-      for (const name of ["paraKeepTags", "paraRowConnectionId"])
-        conceal(form.querySelector(`[name="${name}"]`)?.parentElement ?? null);
-      if (!states.has(form)) {
-        states.set(form, { room: host.room(), dirty: false, loading: false, request: 0 });
-        const section = document.createElement("section");
-        section.className = "tpg-group";
-        section.setAttribute("data-rebuild-settings", "");
-        section.innerHTML = `<h5>지침 세트</h5><label>이 방의 묶음<select data-rebuild-sets></select></label>
-          <div><button type="button" data-rebuild-load>불러오기</button> <button type="button" data-rebuild-new>새 묶음 만들기</button> <button type="button" data-rebuild-edit>묶음 편집</button> <button type="button" data-rebuild-delete>삭제</button></div>
-          <label>방 지침 선택<select data-rebuild-choice></select></label>
-          <p>불러오기 전에 입력한 원래 값과 세트의 적용값을 모두 보존합니다. 아래 칸에 현재 선택한 내용이 표시됩니다.</p>
-          <label>단어장<textarea rows="3" data-rebuild-guide="glossary"></textarea></label>
-          <label>기타 지침<textarea rows="3" data-rebuild-guide="context"></textarea></label>
-          <label>대사 지침<textarea rows="3" data-rebuild-guide="voice"></textarea></label>
-          <h5>번역하지 않을 부분</h5><label>제외 규칙 (한 줄에 하나)<textarea rows="6" data-rebuild-rules></textarea></label>
-          <p>html (항상 적용), code, thinking, decoration, macro, illustration, paired-dialogue, &lt;태그&gt;, /정규식/, 시작 ... 끝</p>
-          <p role="status" data-rebuild-note></p>`;
-        for (const input of Array.from(section.querySelectorAll("textarea, select")))
-          Object.assign(input.style, { display: "block", width: "100%", boxSizing: "border-box" });
-        form.querySelector(".tpg-savebar").before(section);
-        section.addEventListener("input", () => {
-          states.get(form).dirty = true;
-        });
-        section.querySelector("[data-rebuild-load]").addEventListener("click", () => {
-          const id = section.querySelector("[data-rebuild-sets]").value;
-          if (id)
-            request(form, "rebuild.settings.load", [id, fields(form)]);
-        });
-        section.querySelector("[data-rebuild-choice]").addEventListener("change", () => {
-          request(form, "rebuild.settings.choose", [section.querySelector("[data-rebuild-choice]").value, fields(form)]);
-        });
-        const edit = (existing) => {
-          const value = states.get(form).value;
-          const set = existing ? value?.guides.sets.find((s) => s.id === section.querySelector("[data-rebuild-sets]").value) : { id: newId(), name: "", ...fields(form) };
-          if (set)
-            host.edit(set, async (result) => {
-              if (!await request(form, "rebuild.settings.set", [result]))
-                throw new Error("설정을 저장하지 못했습니다.");
-            });
-        };
-        section.querySelector("[data-rebuild-new]").addEventListener("click", () => edit(false));
-        section.querySelector("[data-rebuild-edit]").addEventListener("click", () => edit(true));
-        section.querySelector("[data-rebuild-delete]").addEventListener("click", async () => {
-          const set = states.get(form).value?.guides.sets.find((s) => s.id === section.querySelector("[data-rebuild-sets]").value);
-          if (set && await host.confirmDelete(set.name))
-            await request(form, "rebuild.settings.delete", [set.id]);
-        });
-      }
-      const state = states.get(form);
-      if (state.room !== host.room()) {
-        state.room = host.room();
-        state.value = undefined;
-        state.dirty = false;
-      }
-      if (!state.value && !state.loading) {
-        state.loading = true;
-        const room = state.room, request = ++state.request, before = draft(form);
-        host.call("rebuild.settings.get", [room]).then((v) => {
-          if (states.get(form) === state && state.room === room && host.room() === room && state.request === request && host.enabled() && !stopped)
-            paint(form, v, room, before !== draft(form));
-        }).catch(() => {
-          const note = form.querySelector("[data-rebuild-note]");
-          if (note)
-            note.textContent = "설정을 읽지 못했습니다.";
-        }).finally(() => {
-          state.loading = false;
-          if (state.room !== room)
-            scan();
-        });
-      }
-    }
-  }
-  const observer = new MutationObserver(scan);
-  observer.observe(root, { childList: true, subtree: true });
-  return {
-    refresh: scan,
-    changed() {
-      for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
-        const state = states.get(form);
-        if (state && !state.dirty)
-          state.value = undefined;
-      }
-      scan();
-    },
-    async save() {
-      const form = root.querySelector("form.tpg-form");
-      if (!form || !host.enabled() || !states.get(form)?.value)
-        return;
-      const rule = form.querySelector("[data-rebuild-rules]").value;
-      parseRules(rule);
-      const state = states.get(form), room = state.room, request = ++state.request, before = draft(form);
-      const value = await host.call("rebuild.settings.save", [room, fields(form), rule]);
-      if (states.get(form) === state && state.request === request)
-        paint(form, value, room, before !== draft(form));
-    },
-    stop() {
-      stopped = true;
-      observer.disconnect();
-      restore();
-    }
-  };
-}
-
-// src/host/render-watch.ts
-var RENDER_WAIT_MS = 2000;
-function createRenderWatch(options) {
-  const timer = options.timer ?? { set: (run, ms) => setTimeout(run, ms), clear: (id) => clearTimeout(id) };
-  const entries = new Map;
-  const attempted = new Set;
-  const generations = new Map;
-  const finalSources = new Map;
-  const endedGenerations = new Set;
-  const key = (chat, id) => JSON.stringify([chat, id]);
-  const cancel = (entry) => {
-    if (entry.timer !== undefined)
-      timer.clear(entry.timer);
-    entry.timer = undefined;
-  };
-  const expire = (entry) => {
-    cancel(entry);
-    entry.expired = true;
-    options.changed();
-  };
-  const drop = (k) => {
-    const entry = entries.get(k);
-    if (entry)
-      cancel(entry);
-    entries.delete(k);
-  };
-  const generationKey = (event) => key(event.chatId, event.generationId);
-  const isGenerating = (chat, id, source) => [...generations.values()].some((g) => g.chatId === chat && (g.targetMessageId ? g.targetMessageId === id : g.blocked.has(id) || !g.known.has(id) || source !== undefined && g.known.get(id) !== source));
-  const finishGeneration = (event) => {
-    if (event.generationType === "quiet" || event.generationType === "impersonate" || endedGenerations.has(generationKey(event)))
-      return;
-    endedGenerations.add(generationKey(event));
-    const g = generations.get(generationKey(event));
-    generations.delete(generationKey(event));
-    for (const id of g?.blocked ?? [])
-      drop(key(event.chatId, id));
-    if (event.messageId) {
-      const k = key(event.chatId, event.messageId);
-      drop(k);
-      if (!event.error && typeof event.content === "string")
-        finalSources.set(k, event.content);
-    }
-    options.changed();
-  };
-  return {
-    isGenerating,
-    generationStarted(event) {
-      if (event.generationType === "quiet" || event.generationType === "impersonate")
-        return;
-      const known = new Map([...entries.values()].filter((e) => e.view.chatId === event.chatId).map((e) => [e.view.messageId, e.view.source]));
-      const blocked = new Set;
-      if (event.targetMessageId) {
-        blocked.add(event.targetMessageId);
-        drop(key(event.chatId, event.targetMessageId));
-      }
-      generations.set(generationKey(event), { ...event, known, blocked });
-      options.changed();
-    },
-    generationEnded: finishGeneration,
-    generationStopped: finishGeneration,
-    receive(view, reason = "saved") {
-      if (isGenerating(view.chatId, view.messageId, view.source)) {
-        for (const g of generations.values())
-          if (g.chatId === view.chatId)
-            g.blocked.add(view.messageId);
-        drop(key(view.chatId, view.messageId));
-        options.changed();
-        return;
-      }
-      const expected = finalSources.get(key(view.chatId, view.messageId));
-      if (expected !== undefined && expected !== view.source)
-        return;
-      if (expected !== undefined && view.rendered)
-        finalSources.delete(key(view.chatId, view.messageId));
-      const k = key(view.chatId, view.messageId), previous = entries.get(k);
-      if (reason === "snapshot" && !view.rendered && previous?.view.source === view.source && previous.view.revision === view.revision)
-        return;
-      if (!view.translating && !previous?.view.translating && !view.rendered && previous?.view.source === view.source && previous.view.revision === view.revision && (previous.view.rendered && previous.view.assessment.complete && view.assessment.complete || !previous.view.rendered && previous.reason === reason && JSON.stringify(previous.view) === JSON.stringify(view)))
-        return;
-      if (previous)
-        cancel(previous);
-      const entry = { view, reason };
-      entries.set(k, entry);
-      if (reason !== "snapshot" && !view.original && !view.translating && view.attempted !== false && !view.rendered && view.assessment.complete) {
-        if (attempted.has(k))
-          entry.expired = true;
-        else
-          entry.timer = timer.set(() => {
-            entry.timer = undefined;
-            attempted.add(k);
-            if (!options.invalidate) {
-              expire(entry);
-              return;
-            }
-            entry.timer = timer.set(() => expire(entry), RENDER_WAIT_MS);
-            try {
-              options.invalidate(["*"]);
-            } catch {
-              expire(entry);
-            }
-          }, RENDER_WAIT_MS);
-      }
-      options.changed();
-    },
-    label(chat, id) {
-      if (chat && isGenerating(chat, id))
-        return "응답 생성 중…";
-      const entry = chat ? entries.get(key(chat, id)) : undefined;
-      if (!entry)
-        return "";
-      const { view } = entry;
-      if (view.translating)
-        return "번역 중…";
-      if (view.attempted === false)
-        return "";
-      if (view.original)
-        return "";
-      return !view.assessment.complete ? `${view.status} · ${view.assessment.retained ? "다시 시도" : "이어서 번역"}` : view.rendered ? "번역 완료 (시험용)" : entry.reason === "snapshot" ? "번역 기록 있음 · 표시 확인 대기" : entry.expired ? "번역 저장됨 · 새로고침하면 표시됩니다" : "번역 저장됨 · 표시 확인 중";
-    },
-    view(chat, id) {
-      return chat ? entries.get(key(chat, id))?.view : undefined;
-    },
-    clear() {
-      for (const entry of entries.values())
-        cancel(entry);
-      entries.clear();
-      generations.clear();
-      finalSources.clear();
-      endedGenerations.clear();
-    }
-  };
-}
-
 // src/translate/protect.ts
 class ExcludeRuleError extends Error {
   constructor(message) {
@@ -2998,6 +2643,411 @@ function settingsFor(store, chatId) {
 }
 function effectiveConnectionId(store, chatId) {
   return settingsFor(store, chatId).connectionId || store.defaults.connectionId;
+}
+
+// src/translate/paragraphs.ts
+var BLOCK = "div|svg|table|ul|ol|details|blockquote|figure|pre|section|article|header|footer|main|aside|nav";
+var OPEN = new RegExp(`<(?:${BLOCK})(?:\\s[^<>]*)?>`, "gi");
+var CLOSE = new RegExp(`<\\/(?:${BLOCK})\\s*>`, "gi");
+
+// src/host/migration.ts
+var MIGRATION_LABELS = { inherited: "승계", partial: "부분 승계", preserved: "옛 형식 보존", conflict: "충돌", none: "옛 기록 없음" };
+
+// src/host-emu/rebuild-form.ts
+function paintGuideFields(form, store, room) {
+  const values = roomFields(store, room).values;
+  for (const key of ["glossary", "context", "voice"]) {
+    const input = form.querySelector(`[data-rebuild-guide="${key}"]`);
+    if (input)
+      input.value = values[key];
+  }
+  for (const [field, key] of [["glossary", "glossary"], ["freeContext", "context"], ["incomingVoicePrompt", "voice"]]) {
+    const input = form.querySelector(`[name="${field}"]`);
+    if (input)
+      input.value = values[key];
+  }
+  for (const key of ["freeContextEnabled", "incomingVoiceEnabled"]) {
+    const input = form.querySelector(`[name="${key}"]`);
+    if (input)
+      input.checked = values[key] !== false;
+    const block = form.querySelector(key === "incomingVoiceEnabled" ? "[data-tpg-incoming-voice]" : "[data-tpg-free-context]");
+    if (block)
+      block.hidden = values[key] === false;
+  }
+  form.dispatchEvent?.(new Event("change"));
+}
+function mountRebuildForm(root, host) {
+  const states = new WeakMap;
+  let stopped = false;
+  const hidden = new Map;
+  const conceal = (node) => {
+    if (node) {
+      if (!hidden.has(node))
+        hidden.set(node, node.hidden);
+      node.hidden = true;
+    }
+  };
+  const restore = () => {
+    for (const [node, was] of hidden)
+      node.hidden = was;
+    hidden.clear();
+  };
+  const fields = (form) => ({
+    glossary: form.querySelector('[data-rebuild-guide="glossary"]').value,
+    context: form.querySelector('[data-rebuild-guide="context"]').value,
+    voice: form.querySelector('[data-rebuild-guide="voice"]').value,
+    freeContextEnabled: form.elements.namedItem("freeContextEnabled")?.checked,
+    incomingVoiceEnabled: form.elements.namedItem("incomingVoiceEnabled")?.checked
+  });
+  const draft = (form) => JSON.stringify([fields(form), form.querySelector("[data-rebuild-rules]")?.value]);
+  function paint(form, value, room, preserve = false) {
+    const state = states.get(form);
+    if (!state)
+      return;
+    if (state.room !== room || host.room() !== room || !host.enabled() || stopped)
+      return;
+    state.value = value;
+    if (!preserve)
+      paintGuideFields(form, value.guides, room);
+    const select = form.querySelector("[data-rebuild-sets]");
+    const selected = select.value;
+    select.replaceChildren(new Option("없음", ""), ...value.guides.sets.map((s) => new Option(s.name, s.id)));
+    select.value = preserve ? selected : value.guides.rooms[room]?.setId ?? "";
+    if (!preserve)
+      form.querySelector("[data-rebuild-rules]").value = value.rules[room] ?? value.rules[""] ?? "";
+    const choice = form.querySelector("[data-rebuild-choice]");
+    choice.replaceChildren(...roomFields(value.guides, room).choices.map((c) => new Option(c === "original" ? "원래 값" : "적용값", c)));
+    choice.value = value.guides.rooms[room]?.selected ?? "original";
+    if (!preserve)
+      state.dirty = false;
+  }
+  async function request(form, op, args) {
+    const state = states.get(form), room = state.room, request = ++state.request, before = draft(form);
+    const status = form.querySelector("[data-rebuild-note]");
+    try {
+      const value = await host.call(op, [room, ...args]);
+      if (states.get(form) === state && state.request === request && state.room === room && host.room() === room && host.enabled() && !stopped) {
+        paint(form, value, room, op.endsWith(".set") || op.endsWith(".delete") || before !== draft(form));
+        status.textContent = "저장했습니다.";
+      }
+      return true;
+    } catch {
+      status.textContent = "설정을 저장하지 못했습니다. 입력값을 확인해 주세요.";
+      return false;
+    }
+  }
+  function scan() {
+    if (stopped)
+      return;
+    if (!host.enabled()) {
+      restore();
+      for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
+        form.querySelector("[data-rebuild-settings]")?.remove();
+        states.delete(form);
+      }
+      return;
+    }
+    for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
+      if (!form.querySelector("[data-lv-sections]"))
+        continue;
+      for (const selector of [
+        '[data-lv-section="exclude"]',
+        '[data-tpg-pairs="glossary"]',
+        '[data-tpg-add-row="glossary"]',
+        '[data-tpg-pairs="voice"]',
+        '[data-tpg-add-row="voice"]',
+        '[name="freeContext"]',
+        '[name="freeContextNote"]',
+        '[name="paraKeepTags"]',
+        '[name="paraRowConnectionId"]',
+        "[data-tpg-note-save]",
+        "[data-tpg-note-load]",
+        "[data-tpg-note-delete]",
+        "[data-tpg-upgrade]",
+        "[data-tpg-remove-legacy]",
+        "[data-tpg-upgrade-choice]"
+      ])
+        conceal(form.querySelector(selector));
+      const bundle = form.querySelector('[data-lv-section="bundle"]');
+      for (const child of Array.from(bundle?.children ?? []))
+        if (!child.matches('[data-lv-switch="asDefault"]'))
+          conceal(child);
+      for (const name of ["paraKeepTags", "paraRowConnectionId"])
+        conceal(form.querySelector(`[name="${name}"]`)?.parentElement ?? null);
+      if (!states.has(form)) {
+        states.set(form, { room: host.room(), dirty: false, loading: false, request: 0 });
+        const section = document.createElement("section");
+        section.className = "tpg-group";
+        section.setAttribute("data-rebuild-settings", "");
+        section.innerHTML = `<h5>지침 세트</h5><label>이 방의 묶음<select data-rebuild-sets></select></label>
+          <div><button type="button" data-rebuild-load>불러오기</button> <button type="button" data-rebuild-new>새 묶음 만들기</button> <button type="button" data-rebuild-edit>묶음 편집</button> <button type="button" data-rebuild-delete>삭제</button></div>
+          <label>방 지침 선택<select data-rebuild-choice></select></label>
+          <p>불러오기 전에 입력한 원래 값과 세트의 적용값을 모두 보존합니다. 아래 칸에 현재 선택한 내용이 표시됩니다.</p>
+          <label>단어장<textarea rows="3" data-rebuild-guide="glossary"></textarea></label>
+          <label>기타 지침<textarea rows="3" data-rebuild-guide="context"></textarea></label>
+          <label>대사 지침<textarea rows="3" data-rebuild-guide="voice"></textarea></label>
+          <h5>번역하지 않을 부분</h5><label>제외 규칙 (한 줄에 하나)<textarea rows="6" data-rebuild-rules></textarea></label>
+          <p>html (항상 적용), code, thinking, decoration, macro, illustration, paired-dialogue, &lt;태그&gt;, /정규식/, 시작 ... 끝</p>
+          <p role="status" data-rebuild-note></p>
+          <h5>새 번역 엔진 · 옛 기록</h5>
+          <p>현재 방의 최근 메시지만 저장된 조회 개수 설정으로 점검합니다. 기록을 쓰지 않습니다.</p>
+          <button type="button" data-rebuild-audit>옛 번역 기록 점검</button>
+          <div role="status" data-rebuild-audit-report></div>`;
+        const auditButton = section.querySelector("[data-rebuild-audit]");
+        auditButton.addEventListener("click", async () => {
+          if (!host.audit || !host.enabled() || auditButton.disabled)
+            return;
+          const room = host.room(), output = section.querySelector("[data-rebuild-audit-report]");
+          if (!room) {
+            output.textContent = "현재 방을 선택해 주세요.";
+            return;
+          }
+          auditButton.disabled = true;
+          output.textContent = "점검 중…";
+          try {
+            const report = await host.audit(room);
+            if (stopped || !host.enabled() || host.room() !== room)
+              return;
+            output.replaceChildren();
+            const summary = document.createElement("p");
+            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 충돌 ${report.counts.conflict}`;
+            output.append(summary);
+            const list = document.createElement("ol");
+            for (const row of report.rows) {
+              const item = document.createElement("li");
+              item.textContent = `${row.messageId} · 스와이프 ${row.swipeIndex + 1}: ${MIGRATION_LABELS[row.kind]} — ${row.reasons.join(" ")}`;
+              list.append(item);
+            }
+            output.append(list);
+            if (!report.rows.length)
+              output.append(document.createTextNode("조회 범위에 메시지가 없습니다."));
+          } catch {
+            if (host.room() === room && host.enabled())
+              output.textContent = "옛 기록을 점검하지 못했습니다. 다시 눌러 주세요.";
+          } finally {
+            auditButton.disabled = false;
+          }
+        });
+        for (const input of Array.from(section.querySelectorAll("textarea, select")))
+          Object.assign(input.style, { display: "block", width: "100%", boxSizing: "border-box" });
+        form.querySelector(".tpg-savebar").before(section);
+        section.addEventListener("input", () => {
+          states.get(form).dirty = true;
+        });
+        section.querySelector("[data-rebuild-load]").addEventListener("click", () => {
+          const id = section.querySelector("[data-rebuild-sets]").value;
+          if (id)
+            request(form, "rebuild.settings.load", [id, fields(form)]);
+        });
+        section.querySelector("[data-rebuild-choice]").addEventListener("change", () => {
+          request(form, "rebuild.settings.choose", [section.querySelector("[data-rebuild-choice]").value, fields(form)]);
+        });
+        const edit = (existing) => {
+          const value = states.get(form).value;
+          const set = existing ? value?.guides.sets.find((s) => s.id === section.querySelector("[data-rebuild-sets]").value) : { id: newId(), name: "", ...fields(form) };
+          if (set)
+            host.edit(set, async (result) => {
+              if (!await request(form, "rebuild.settings.set", [result]))
+                throw new Error("설정을 저장하지 못했습니다.");
+            });
+        };
+        section.querySelector("[data-rebuild-new]").addEventListener("click", () => edit(false));
+        section.querySelector("[data-rebuild-edit]").addEventListener("click", () => edit(true));
+        section.querySelector("[data-rebuild-delete]").addEventListener("click", async () => {
+          const set = states.get(form).value?.guides.sets.find((s) => s.id === section.querySelector("[data-rebuild-sets]").value);
+          if (set && await host.confirmDelete(set.name))
+            await request(form, "rebuild.settings.delete", [set.id]);
+        });
+      }
+      const state = states.get(form);
+      if (state.room !== host.room()) {
+        state.room = host.room();
+        state.value = undefined;
+        state.dirty = false;
+        form.querySelector("[data-rebuild-audit-report]").textContent = "";
+      }
+      if (!state.value && !state.loading) {
+        state.loading = true;
+        const room = state.room, request = ++state.request, before = draft(form);
+        host.call("rebuild.settings.get", [room]).then((v) => {
+          if (states.get(form) === state && state.room === room && host.room() === room && state.request === request && host.enabled() && !stopped)
+            paint(form, v, room, before !== draft(form));
+        }).catch(() => {
+          const note = form.querySelector("[data-rebuild-note]");
+          if (note)
+            note.textContent = "설정을 읽지 못했습니다.";
+        }).finally(() => {
+          state.loading = false;
+          if (state.room !== room)
+            scan();
+        });
+      }
+    }
+  }
+  const observer = new MutationObserver(scan);
+  observer.observe(root, { childList: true, subtree: true });
+  return {
+    refresh: scan,
+    changed() {
+      for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
+        const state = states.get(form);
+        if (state && !state.dirty)
+          state.value = undefined;
+      }
+      scan();
+    },
+    async save() {
+      const form = root.querySelector("form.tpg-form");
+      if (!form || !host.enabled() || !states.get(form)?.value)
+        return;
+      const rule = form.querySelector("[data-rebuild-rules]").value;
+      parseRules(rule);
+      const state = states.get(form), room = state.room, request = ++state.request, before = draft(form);
+      const value = await host.call("rebuild.settings.save", [room, fields(form), rule]);
+      if (states.get(form) === state && state.request === request)
+        paint(form, value, room, before !== draft(form));
+    },
+    stop() {
+      stopped = true;
+      observer.disconnect();
+      restore();
+    }
+  };
+}
+
+// src/host/render-watch.ts
+var RENDER_WAIT_MS = 2000;
+function createRenderWatch(options) {
+  const timer = options.timer ?? { set: (run, ms) => setTimeout(run, ms), clear: (id) => clearTimeout(id) };
+  const entries = new Map;
+  const attempted = new Set;
+  const generations = new Map;
+  const finalSources = new Map;
+  const endedGenerations = new Set;
+  const key = (chat, id) => JSON.stringify([chat, id]);
+  const cancel = (entry) => {
+    if (entry.timer !== undefined)
+      timer.clear(entry.timer);
+    entry.timer = undefined;
+  };
+  const expire = (entry) => {
+    cancel(entry);
+    entry.expired = true;
+    options.changed();
+  };
+  const drop = (k) => {
+    const entry = entries.get(k);
+    if (entry)
+      cancel(entry);
+    entries.delete(k);
+  };
+  const generationKey = (event) => key(event.chatId, event.generationId);
+  const isGenerating = (chat, id, source) => [...generations.values()].some((g) => g.chatId === chat && (g.targetMessageId ? g.targetMessageId === id : g.blocked.has(id) || !g.known.has(id) || source !== undefined && g.known.get(id) !== source));
+  const finishGeneration = (event) => {
+    if (event.generationType === "quiet" || event.generationType === "impersonate" || endedGenerations.has(generationKey(event)))
+      return;
+    endedGenerations.add(generationKey(event));
+    const g = generations.get(generationKey(event));
+    generations.delete(generationKey(event));
+    for (const id of g?.blocked ?? [])
+      drop(key(event.chatId, id));
+    if (event.messageId) {
+      const k = key(event.chatId, event.messageId);
+      drop(k);
+      if (!event.error && typeof event.content === "string")
+        finalSources.set(k, event.content);
+    }
+    options.changed();
+  };
+  return {
+    isGenerating,
+    generationStarted(event) {
+      if (event.generationType === "quiet" || event.generationType === "impersonate")
+        return;
+      const known = new Map([...entries.values()].filter((e) => e.view.chatId === event.chatId).map((e) => [e.view.messageId, e.view.source]));
+      const blocked = new Set;
+      if (event.targetMessageId) {
+        blocked.add(event.targetMessageId);
+        drop(key(event.chatId, event.targetMessageId));
+      }
+      generations.set(generationKey(event), { ...event, known, blocked });
+      options.changed();
+    },
+    generationEnded: finishGeneration,
+    generationStopped: finishGeneration,
+    receive(view, reason = "saved") {
+      if (isGenerating(view.chatId, view.messageId, view.source)) {
+        for (const g of generations.values())
+          if (g.chatId === view.chatId)
+            g.blocked.add(view.messageId);
+        drop(key(view.chatId, view.messageId));
+        options.changed();
+        return;
+      }
+      const expected = finalSources.get(key(view.chatId, view.messageId));
+      if (expected !== undefined && expected !== view.source)
+        return;
+      if (expected !== undefined && view.rendered)
+        finalSources.delete(key(view.chatId, view.messageId));
+      const k = key(view.chatId, view.messageId), previous = entries.get(k);
+      if (reason === "snapshot" && !view.rendered && previous?.view.source === view.source && previous.view.revision === view.revision)
+        return;
+      if (!view.translating && !previous?.view.translating && !view.rendered && previous?.view.source === view.source && previous.view.revision === view.revision && (previous.view.rendered && previous.view.assessment.complete && view.assessment.complete || !previous.view.rendered && previous.reason === reason && JSON.stringify(previous.view) === JSON.stringify(view)))
+        return;
+      if (previous)
+        cancel(previous);
+      const entry = { view, reason };
+      entries.set(k, entry);
+      if (reason !== "snapshot" && !view.original && !view.translating && view.attempted !== false && !view.rendered && view.assessment.complete) {
+        if (attempted.has(k))
+          entry.expired = true;
+        else
+          entry.timer = timer.set(() => {
+            entry.timer = undefined;
+            attempted.add(k);
+            if (!options.invalidate) {
+              expire(entry);
+              return;
+            }
+            entry.timer = timer.set(() => expire(entry), RENDER_WAIT_MS);
+            try {
+              options.invalidate(["*"]);
+            } catch {
+              expire(entry);
+            }
+          }, RENDER_WAIT_MS);
+      }
+      options.changed();
+    },
+    label(chat, id) {
+      if (chat && isGenerating(chat, id))
+        return "응답 생성 중…";
+      const entry = chat ? entries.get(key(chat, id)) : undefined;
+      if (!entry)
+        return "";
+      const { view } = entry;
+      if (view.translating)
+        return "번역 중…";
+      if (view.legacyPreserved)
+        return view.status;
+      if (view.attempted === false)
+        return "";
+      if (view.original)
+        return "";
+      return !view.assessment.complete ? `${view.status} · ${view.assessment.retained ? "다시 시도" : "이어서 번역"}` : view.rendered ? "번역 완료 (시험용)" : entry.reason === "snapshot" ? "번역 기록 있음 · 표시 확인 대기" : entry.expired ? "번역 저장됨 · 새로고침하면 표시됩니다" : "번역 저장됨 · 표시 확인 중";
+    },
+    view(chat, id) {
+      return chat ? entries.get(key(chat, id))?.view : undefined;
+    },
+    clear() {
+      for (const entry of entries.values())
+        cancel(entry);
+      entries.clear();
+      generations.clear();
+      finalSources.clear();
+      endedGenerations.clear();
+    }
+  };
 }
 
 // src/bundles.ts
@@ -10387,6 +10437,14 @@ function createTrialAction(body, row, neighbor, icon, run, actions) {
   cancel.type = "button";
   cancel.textContent = "취소";
   cancel.setAttribute("data-rebuild-cancel", "");
+  const migrate = doc.createElement("button");
+  migrate.type = "button";
+  migrate.textContent = "새로 번역";
+  migrate.setAttribute("data-rebuild-migrate", "");
+  migrate.addEventListener("click", () => {
+    if (!migrate.disabled)
+      button.click();
+  });
   cancel.addEventListener("click", async () => {
     if (cancel.disabled)
       return;
@@ -10402,7 +10460,7 @@ function createTrialAction(body, row, neighbor, icon, run, actions) {
   const statusText = actions ? doc.createElement("span") : status;
   if (actions) {
     cancel.style.marginInlineStart = "0.5rem";
-    status.append(statusText, cancel);
+    status.append(statusText, cancel, migrate);
   }
   const bar = actions ? doc.createElement("div") : undefined;
   if (bar) {
@@ -10448,6 +10506,8 @@ function createTrialAction(body, row, neighbor, icon, run, actions) {
   const paint = (label) => {
     latestLabel = label;
     const view = actions?.view();
+    write(migrate, "hidden", !view?.legacyPreserved);
+    write(migrate, "disabled", pending || !!view?.translating);
     const busy = pending || !!view?.translating;
     write(button, "disabled", busy);
     write(cancel, "hidden", !view?.translating);
@@ -13117,6 +13177,7 @@ function setup(ctx) {
     };
   }
   const rebuildForm = mountRebuildForm(settingsHost.element, {
+    audit: (room) => call("rebuild.migration.audit", [room]),
     enabled: () => store?.rebuildTrial === true,
     room: () => chatId ?? "",
     call: (op, args) => call(op, args),
