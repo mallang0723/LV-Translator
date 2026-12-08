@@ -116,7 +116,7 @@ test('4b 새 기록 충돌 우선, TT가 있으면 더 오래된 0.4로 덮지 �
 test('4b dry-run에 이어받음(0.5 문단 키) 메시지 수 추가, 부분도 포함, 쓰기 0', async () => {
   const rows = [message(), message('Changed.\n\nSecond.'), message('New.')], before = JSON.stringify(rows);
   const report = await auditLegacy({ recent: async () => rows }, 'room', settings);
-  expect(report.counts).toEqual({ inherited: 1, partial: 2, preserved: 0, conflict: 0, migrated: 0, existing: 0, paragraph05: 2 });
+  expect(report.counts).toEqual({ inherited: 1, partial: 2, preserved: 0, conflict: 0, migrated: 0, migratedPartial: 0, existing: 0, paragraph05: 2 });
   expect(JSON.stringify(rows)).toBe(before);
 });
 test('4b 0.5 판정 stamp는 스와이프 보정 입력을 포함', () => {

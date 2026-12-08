@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v15
+// st_translator 0.6.0-v16
 
 // src/host-emu/rebuild-compare.ts
 var SYNC_SOURCE_PREF = "translation-presets-glossary-sync-source";
@@ -2917,12 +2917,13 @@ function mountRebuildForm(root, host) {
               return;
             output.replaceChildren();
             const summary = document.createElement("p");
-            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 이어받음 완료 ${report.counts.migrated} / 새 기록 있음 ${report.counts.existing} / 충돌 ${report.counts.conflict} / 이어받음(0.5 문단 키) ${report.counts.paragraph05}`;
+            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 이어받음 완료 ${report.counts.migrated} / 이어받음(미번역 남음) ${report.counts.migratedPartial} / 새 기록 있음 ${report.counts.existing} / 충돌 ${report.counts.conflict} / 이어받음(0.5 문단 키) ${report.counts.paragraph05}`;
             output.append(summary);
             const list = document.createElement("ol");
             for (const row of report.rows) {
               const item = document.createElement("li");
-              item.textContent = `${row.messageId} · 스와이프 ${row.swipeIndex + 1}: ${MIGRATION_LABELS[row.kind]} — ${row.reasons.join(" ")}`;
+              const label = row.kind === "migrated" && row.missing ? `이어받음(${row.missing}개 문단 미번역)` : MIGRATION_LABELS[row.kind];
+              item.textContent = `${row.messageId} · 스와이프 ${row.swipeIndex + 1}: ${label} — ${row.reasons.join(" ")}`;
               list.append(item);
             }
             output.append(list);
@@ -3179,10 +3180,16 @@ function createEngineSwitchWatch(options) {
     async change(enabled, chat, ids) {
       clear();
       const current = epoch;
+      if (!enabled) {
+        try {
+          options.invalidate?.(["*"]);
+        } catch {}
+        return;
+      }
       const fallback = () => {
         if (current === epoch) {
           clear();
-          options.notify(enabled ? "새로고침하면 새 번역 엔진이 적용됩니다" : "새로고침하면 기존 번역 엔진이 적용됩니다");
+          options.notify("새로고침하면 새 번역 엔진이 적용됩니다");
         }
       };
       pending = { armed: false, enabled, chat, ids: new Set(ids) };

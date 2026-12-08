@@ -18,7 +18,7 @@ test('4b 실제 RPC 점검·render·저장 이벤트: 0.5 출처와 미번역, �
     const m = { ...makeMessage('m', source), metadata: { ...metadata(), st_translator_tt: { 0: tt('Second.', '손수정한 둘째.') } } };
     h.messages.push(m); const before = JSON.stringify(m.metadata);
     const report = await rpc(h, 'rebuild.migration.audit', ['chat']);
-    expect(report.data.counts).toEqual({ inherited: 0, partial: 1, preserved: 0, conflict: 0, migrated: 0, existing: 0, paragraph05: 1 });
+    expect(report.data.counts).toEqual({ inherited: 0, partial: 1, preserved: 0, conflict: 0, migrated: 0, migratedPartial: 0, existing: 0, paragraph05: 1 });
     expect(h.updates).toHaveLength(0); expect(h.settingsWrites).toHaveLength(0); expect(h.chatMetadata.writes).toHaveLength(0);
     expect(JSON.stringify(m.metadata)).toBe(before);
     await rpc(h, 'rebuild.prepare', ['chat']);

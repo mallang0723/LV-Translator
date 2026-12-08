@@ -73,7 +73,9 @@ export class TranslationHost {
       let records;
       try { records = recordsFrom(message); } catch { return; }
       const mark = records.migrations?.find(m => sameIdentity(m.identity, identity) && m.stamp === stamp);
-      if (mark && !(mark.kind === 'partial' && readRecord(message, identity))) { this.migrationChecks.set(key, { stamp, result: mark }); return; }
+      // v15 can leave pending dialogue after supplementing other formatting,
+      // with a 'migrated' receipt. Recheck existing records, never clear receipts.
+      if (mark && !(['partial', 'migrated'].includes(mark.kind) && readRecord(message, identity))) { this.migrationChecks.set(key, { stamp, result: mark }); return; }
       const result = migrateLegacy(message, settings);
       if (result.kind === 'none' || result.kind === 'conflict' || result.kind === 'existing' || (result.kind === 'migrated' && !result.supplemented)) { this.migrationChecks.set(key, { stamp, result }); return; }
       const recordsStamp = JSON.stringify(message.metadata[RECORD_KEY]);

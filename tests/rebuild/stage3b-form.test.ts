@@ -57,8 +57,8 @@ test('4단계 설정 점검은 클릭 때만 실행하고 수치·사유를 글�
   let gate = Promise.resolve();
   const form = mountRebuildForm(f.doc.body as any, { enabled: () => enabled, room: () => room, edit() {}, confirmDelete: async () => false,
     call: async () => ensureRoom(await repo.read(), room),
-    async audit(chat) { calls++; expect(chat).toBe('room'); await gate; return { counts: { inherited: 1, partial: 2, preserved: 3, conflict: 4, migrated: 5, existing: 6, paragraph05: 2 },
-      rows: [{ messageId: '<img>', swipeIndex: 0, kind: 'preserved', reasons: ['원문 일치 불명'] }] }; },
+    async audit(chat) { calls++; expect(chat).toBe('room'); await gate; return { counts: { inherited: 1, partial: 2, preserved: 3, conflict: 4, migrated: 5, migratedPartial: 7, existing: 6, paragraph05: 2 },
+      rows: [{ messageId: '<img>', swipeIndex: 0, kind: 'migrated', missing: 2, reasons: ['2개 문단 미번역'] }] }; },
   });
   const q = (s: string): any => f.form.querySelector(s);
   try {
@@ -66,8 +66,8 @@ test('4단계 설정 점검은 클릭 때만 실행하고 수치·사유를 글�
     await q('[data-rebuild-audit]').handlers.get('click')();
     expect(calls).toBe(1);
     const output = q('[data-rebuild-audit-report]');
-    expect(output.querySelector('p').textContent).toBe('승계 1 / 부분 2 / 보존 3 / 이어받음 완료 5 / 새 기록 있음 6 / 충돌 4 / 이어받음(0.5 문단 키) 2');
-    expect(output.querySelector('li').textContent).toContain('<img> · 스와이프 1: 옛 형식 보존');
+    expect(output.querySelector('p').textContent).toBe('승계 1 / 부분 2 / 보존 3 / 이어받음 완료 5 / 이어받음(미번역 남음) 7 / 새 기록 있음 6 / 충돌 4 / 이어받음(0.5 문단 키) 2');
+    expect(output.querySelector('li').textContent).toContain('<img> · 스와이프 1: 이어받음(2개 문단 미번역)');
     expect(output.querySelector('img')).toBeNull();
     gate = new Promise<void>(r => { release = r; });
     const pending = q('[data-rebuild-audit]').handlers.get('click')();

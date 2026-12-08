@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v15
+// st_translator 0.6.0-v16
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -3863,7 +3863,57 @@ function legacyInline(source) {
     return;
   return { serialized, visible, wrappers, atoms };
 }
-function restoreLegacyInline(ledger, text) {
+function legacyDialogue(base) {
+  const normalize = (s) => s.replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB]/g, '"').replace(/[\u2018\u2019\u201A\u201B]/g, "'");
+  if (base.wrappers.some((w) => normalize(w.open) !== w.open || normalize(w.close) !== w.close) || base.atoms.some((a) => normalize(a) !== a || !/^(?:`|<code\b)/i.test(a) && /["&]/.test(a)))
+    return;
+  const wrappers = [], stack = [];
+  const feet = /(?<=\d(?:'|&#(?:0*39|x0*27);|&apos;)\d+)/iy;
+  let serialized = "", quote;
+  for (const part of normalize(base.serialized).split(/(<\/?x\d+>|\u27EA\d+\u27EB)/)) {
+    const mark = /^<(\/?)x(\d+)>$/.exec(part);
+    if (mark) {
+      const original = Number(mark[2]);
+      if (!mark[1]) {
+        const index = wrappers.push(base.wrappers[original - 1]);
+        stack.push({ original, index });
+        serialized += `<x${index}>`;
+      } else {
+        if (stack.at(-1)?.original !== original)
+          return;
+        serialized += `</x${stack.pop().index}>`;
+      }
+      continue;
+    }
+    if (/^\u27EA\d+\u27EB$/.test(part)) {
+      serialized += part;
+      continue;
+    }
+    for (let at = 0;at < part.length; at++) {
+      const ch = part[at];
+      feet.lastIndex = at;
+      if (ch !== '"' || feet.test(part)) {
+        serialized += ch;
+        continue;
+      }
+      if (quote === undefined) {
+        quote = wrappers.push({ tag: "span", open: "", close: "" });
+        stack.push({ index: quote });
+        serialized += `<x${quote}>"`;
+      } else {
+        if (stack.at(-1)?.index !== quote)
+          return;
+        serialized += `"</x${quote}>`;
+        stack.pop();
+        quote = undefined;
+      }
+    }
+  }
+  if (stack.length || wrappers.length === base.wrappers.length)
+    return;
+  return { serialized, visible: normalize(base.visible), wrappers, atoms: base.atoms, base };
+}
+function restoreInline(ledger, text) {
   const marker = /<\/?x\d+>|\u27EA\d+\u27EB/g;
   if (JSON.stringify(text.match(marker) ?? []) !== JSON.stringify(ledger.serialized.match(marker) ?? []))
     return;
@@ -3871,9 +3921,15 @@ function restoreLegacyInline(ledger, text) {
     return;
   const restored = text.replace(/<(\/?)x(\d+)>|\u27EA(\d+)\u27EB/g, (_m, slash, n, atom) => atom ? ledger.atoms[Number(atom) - 1] : ledger.wrappers[Number(n) - 1][slash ? "close" : "open"]);
   const check = legacyInline(restored);
-  if (!check || JSON.stringify(check.wrappers) !== JSON.stringify(ledger.wrappers) || JSON.stringify(check.atoms) !== JSON.stringify(ledger.atoms) || JSON.stringify(check.serialized.match(marker) ?? []) !== JSON.stringify(ledger.serialized.match(marker) ?? []))
+  const base = ledger.base ?? ledger;
+  if (!check || JSON.stringify(check.wrappers) !== JSON.stringify(base.wrappers) || JSON.stringify(check.atoms) !== JSON.stringify(base.atoms) || JSON.stringify(check.serialized.match(marker) ?? []) !== JSON.stringify(base.serialized.match(marker) ?? []))
     return;
   return restored;
+}
+function restoreLegacyInline(ledger, text) {
+  const dialogue = legacyDialogue(ledger);
+  const results = new Set([restoreInline(ledger, text), dialogue && restoreInline(dialogue, text)].filter((s) => s !== undefined));
+  return results.size === 1 ? [...results][0] : undefined;
 }
 function splitLegacyCodeParagraph(units, text) {
   const atoms = units.filter((u) => u.kind === "original" && u.reason !== "whitespace");
@@ -4132,14 +4188,27 @@ function migrateLegacy(message, settings) {
   };
 }
 async function auditLegacy(port, chat, settings, uid) {
-  const report = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, migrated: 0, existing: 0, paragraph05: 0 }, rows: [] };
+  const report = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, migrated: 0, migratedPartial: 0, existing: 0, paragraph05: 0 }, rows: [] };
   for (const message of await port.recent(chat, uid)) {
     const value = migrateLegacy(message, settings);
+    const stored = value.kind === "migrated" && readRecord(message, identify(message));
+    const assessment = stored ? assess(planSource(message.content, settings.rules), stored) : undefined;
+    const missing = assessment?.missing;
     if (value.kind !== "none")
-      report.counts[value.kind]++;
+      report.counts[value.kind === "migrated" && missing ? "migratedPartial" : value.kind]++;
     if (value.record && Object.values(value.record.outcomes).some((o) => o.state === "translated" && o.migrated === "0.5"))
       report.counts.paragraph05++;
-    report.rows.push({ messageId: message.id, swipeIndex: message.swipeIndex ?? 0, kind: value.kind, reasons: value.reasons });
+    const reasons = assessment ? [
+      `\uD604\uC7AC \uC800\uC7A5\uB41C \uAE30\uB85D: ${assessment.translated}\uAC1C \uBC88\uC5ED, ${assessment.missing}\uAC1C \uBBF8\uBC88\uC5ED.`,
+      ...value.supplemented ? ["\uB2E4\uC74C \uD45C\uC2DC\uC5D0\uC11C \uCD94\uAC00 \uBCF5\uC6D0\uD560 \uC218 \uC788\uB294 \uBB38\uB2E8\uC774 \uC788\uC2B5\uB2C8\uB2E4. \uC810\uAC80\uC740 \uC800\uC7A5\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4."] : []
+    ] : value.reasons;
+    report.rows.push({
+      messageId: message.id,
+      swipeIndex: message.swipeIndex ?? 0,
+      kind: value.kind,
+      reasons,
+      ...missing !== undefined ? { missing } : {}
+    });
   }
   return report;
 }
@@ -5088,7 +5157,7 @@ class TranslationHost {
         return;
       }
       const mark = records.migrations?.find((m) => sameIdentity(m.identity, identity) && m.stamp === stamp);
-      if (mark && !(mark.kind === "partial" && readRecord(message, identity))) {
+      if (mark && !(["partial", "migrated"].includes(mark.kind) && readRecord(message, identity))) {
         this.migrationChecks.set(key, { stamp, result: mark });
         return;
       }
@@ -6120,7 +6189,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v15";
+var SELF_VERSION = "0.6.0-v16";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;

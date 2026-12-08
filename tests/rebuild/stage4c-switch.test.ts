@@ -17,7 +17,7 @@ for (const path of ['render', 'partial-render', 'noop', 'missing', 'throw', 'off
   await watch.change(path !== 'off', 'chat', ['a', 'b']);
   expect(order).toEqual(path === 'off' ? ['invalidate'] : path === 'missing' ? ['prepare'] : ['prepare', 'invalidate']);
   timer.tick();
-  expect(notices).toEqual(path === 'render' ? [] : [path === 'off' ? '새로고침하면 기존 번역 엔진이 적용됩니다' : '새로고침하면 새 번역 엔진이 적용됩니다']);
+  expect(notices).toEqual(path === 'render' || path === 'off' ? [] : ['새로고침하면 새 번역 엔진이 적용됩니다']);
   watch.clear(); timer.tick(); expect(order.filter(s => s === 'invalidate').length).toBeLessThanOrEqual(1);
 });
 test('4c 방 이동·빠른 켬/끔 전환이면 늦은 준비 결과 폐기', async () => {
@@ -37,4 +37,12 @@ test('4c 준비 응답이 멈추면 새로고침 안내, 뒤늦은 응답으로 
   const pending = watch.change(true, 'chat', ['a']); timer.tick();
   const before = [...calls]; release(); await pending;
   expect(before).toEqual(['새로고침하면 새 번역 엔진이 적용됩니다']); expect(calls).toEqual(before);
+});
+
+for (const path of ['missing', 'throw', 'noop']) test(`4d 끔 확인 수단이 없으면 안내하지 않음: ${path}`, async () => {
+  const { createEngineSwitchWatch } = await import('../../src/host/engine-switch');
+  const timer = clock(), calls: string[] = [];
+  const watch = createEngineSwitchWatch({ timer, prepare: async () => { calls.push('prepare'); }, notify: s => calls.push(s),
+    invalidate: path === 'missing' ? undefined : () => { if (path === 'throw') throw Error('unsupported'); } });
+  await watch.change(false, 'chat', ['a']); timer.tick(); expect(calls).toEqual([]);
 });

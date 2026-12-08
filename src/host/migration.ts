@@ -177,18 +177,25 @@ export function migrateLegacy(message: Message, settings: Settings): MigrationRe
     reasons: [`원문 전체 해시·길이와 정확한 문단 범위를 대조했습니다. ${assessment.translated}개 승계, ${assessment.missing}개 미번역.`] };
 }
 export interface MigrationReport {
-  /** paragraph05 is a subset of inherited + partial + migrated: messages with at least one adopted TT unit. */
-  counts: Record<Exclude<MigrationKind, 'none'> | 'paragraph05', number>;
-  rows: Array<{ messageId: string; swipeIndex: number; kind: MigrationKind; reasons: string[] }>;
+  /** paragraph05 is a subset of inherited + partial + migrated + migratedPartial. */
+  counts: Record<Exclude<MigrationKind, 'none'> | 'migratedPartial' | 'paragraph05', number>;
+  rows: Array<{ messageId: string; swipeIndex: number; kind: MigrationKind; reasons: string[]; missing?: number }>;
 }
 /** This port only exposes a bounded fresh read. No cache preparation, writes or model calls. */
 export async function auditLegacy(port: { recent(chat: string, uid?: string): Promise<Message[]> }, chat: string, settings: Settings, uid?: string): Promise<MigrationReport> {
-  const report: MigrationReport = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, migrated: 0, existing: 0, paragraph05: 0 }, rows: [] };
+  const report: MigrationReport = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, migrated: 0, migratedPartial: 0, existing: 0, paragraph05: 0 }, rows: [] };
   for (const message of await port.recent(chat, uid)) {
     const value = migrateLegacy(message, settings);
-    if (value.kind !== 'none') report.counts[value.kind]++;
+    // Audit the stored record, not a candidate that has not been saved yet.
+    const stored = value.kind === 'migrated' && readRecord(message, identify(message)!);
+    const assessment = stored ? assess(planSource(message.content, settings.rules), stored) : undefined;
+    const missing = assessment?.missing;
+    if (value.kind !== 'none') report.counts[value.kind === 'migrated' && missing ? 'migratedPartial' : value.kind]++;
     if (value.record && Object.values(value.record.outcomes).some(o => o.state === 'translated' && o.migrated === '0.5')) report.counts.paragraph05++;
-    report.rows.push({ messageId: message.id, swipeIndex: message.swipeIndex ?? 0, kind: value.kind, reasons: value.reasons });
+    const reasons = assessment ? [`현재 저장된 기록: ${assessment.translated}개 번역, ${assessment.missing}개 미번역.`,
+      ...(value.supplemented ? ['다음 표시에서 추가 복원할 수 있는 문단이 있습니다. 점검은 저장하지 않습니다.'] : [])] : value.reasons;
+    report.rows.push({ messageId: message.id, swipeIndex: message.swipeIndex ?? 0, kind: value.kind, reasons,
+      ...(missing !== undefined ? { missing } : {}) });
   }
   return report;
 }

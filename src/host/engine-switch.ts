@@ -19,7 +19,13 @@ export function createEngineSwitchWatch(options: {
     },
     async change(enabled: boolean, chat: string, ids: string[]) {
       clear(); const current = epoch;
-      const fallback = () => { if (current === epoch) { clear(); options.notify(enabled ? '새로고침하면 새 번역 엔진이 적용됩니다' : '새로고침하면 기존 번역 엔진이 적용됩니다'); } };
+      if (!enabled) {
+        // The typed display API has no acknowledgement for the legacy renderer.
+        // Invalidation returning (or throwing) cannot prove a refresh is needed.
+        try { options.invalidate?.(['*']); } catch { /* No unverified notice. */ }
+        return;
+      }
+      const fallback = () => { if (current === epoch) { clear(); options.notify('새로고침하면 새 번역 엔진이 적용됩니다'); } };
       pending = { armed: false, enabled, chat, ids: new Set(ids) };
       if (ids.length) pending.timer = timer.set(fallback, RENDER_WAIT_MS);
       try { if (enabled) await options.prepare(chat); }

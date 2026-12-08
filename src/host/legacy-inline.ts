@@ -3,7 +3,7 @@
  */
 const WRAPPERS = new Set('strong b em i u s del ins span font mark a small big sub sup q abbr cite'.split(' '));
 interface Wrapper { tag: string; open: string; close: string }
-interface Ledger { serialized: string; visible: string; wrappers: Wrapper[]; atoms: string[] }
+interface Ledger { serialized: string; visible: string; wrappers: Wrapper[]; atoms: string[]; base?: Ledger }
 interface Frame { tag: string; delimiter: string; index: number }
 export function legacyInline(source: string): Ledger | undefined {
   const wrappers: Wrapper[] = [], atoms: string[] = [], stack: Frame[] = [];
@@ -97,8 +97,52 @@ export function legacyInline(source: string): Ledger | undefined {
   if (stack.length) return;
   return { serialized, visible, wrappers, atoms };
 }
+/** Host MessageContent.tsx:142–234 normalizes these quotes, then toggles a
+ * dialogue span across inline tags. A strict stack rejects HTML that would
+ * require browser repair, and unmatched quotes are deliberately not healed.
+ */
+export function legacyDialogue(base: Ledger): Ledger | undefined {
+  const normalize = (s: string) => s.replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB]/g, '"')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'");
+  // Unknown quotes inside non-code atoms can change the host's global toggle.
+  // Normalization inside attributes/atoms also needs a separate DOM proof.
+  if (base.wrappers.some(w => normalize(w.open) !== w.open || normalize(w.close) !== w.close) ||
+    base.atoms.some(a => normalize(a) !== a || (!/^(?:`|<code\b)/i.test(a) && /["&]/.test(a)))) return;
+  const wrappers: Wrapper[] = [], stack: Array<{ original?: number; index: number }> = [];
+  const feet = /(?<=\d(?:'|&#(?:0*39|x0*27);|&apos;)\d+)/iy;
+  let serialized = '', quote: number | undefined;
+  for (const part of normalize(base.serialized).split(/(<\/?x\d+>|⟪\d+⟫)/)) {
+    const mark = /^<(\/?)x(\d+)>$/.exec(part);
+    if (mark) {
+      const original = Number(mark[2]);
+      if (!mark[1]) {
+        const index = wrappers.push(base.wrappers[original - 1]!);
+        stack.push({ original, index }); serialized += `<x${index}>`;
+      } else {
+        if (stack.at(-1)?.original !== original) return;
+        serialized += `</x${stack.pop()!.index}>`;
+      }
+      continue;
+    }
+    if (/^⟪\d+⟫$/.test(part)) { serialized += part; continue; }
+    for (let at = 0; at < part.length; at++) {
+      const ch = part[at]!;
+      feet.lastIndex = at;
+      if (ch !== '"' || feet.test(part)) { serialized += ch; continue; }
+      if (quote === undefined) {
+        quote = wrappers.push({ tag: 'span', open: '', close: '' });
+        stack.push({ index: quote }); serialized += `<x${quote}>"`;
+      } else {
+        if (stack.at(-1)?.index !== quote) return;
+        serialized += `"</x${quote}>`; stack.pop(); quote = undefined;
+      }
+    }
+  }
+  if (stack.length || wrappers.length === base.wrappers.length) return;
+  return { serialized, visible: normalize(base.visible), wrappers, atoms: base.atoms, base };
+}
 /** Exact marker trace enforces count, identity, order and parentage together. */
-export function restoreLegacyInline(ledger: Ledger, text: string): string | undefined {
+function restoreInline(ledger: Ledger, text: string): string | undefined {
   const marker = /<\/?x\d+>|⟪\d+⟫/g;
   if (JSON.stringify(text.match(marker) ?? []) !== JSON.stringify(ledger.serialized.match(marker) ?? [])) return;
   if (/⟦|⟧/.test(text) || /<\/?x|[⟪⟫]/i.test(text.replace(marker, ''))) return;
@@ -106,10 +150,20 @@ export function restoreLegacyInline(ledger: Ledger, text: string): string | unde
     ? ledger.atoms[Number(atom) - 1]!
     : ledger.wrappers[Number(n) - 1]![slash ? 'close' : 'open']);
   const check = legacyInline(restored);
-  if (!check || JSON.stringify(check.wrappers) !== JSON.stringify(ledger.wrappers) ||
-    JSON.stringify(check.atoms) !== JSON.stringify(ledger.atoms) ||
-    JSON.stringify(check.serialized.match(marker) ?? []) !== JSON.stringify(ledger.serialized.match(marker) ?? [])) return;
+  const base = ledger.base ?? ledger;
+  if (!check || JSON.stringify(check.wrappers) !== JSON.stringify(base.wrappers) ||
+    JSON.stringify(check.atoms) !== JSON.stringify(base.atoms) ||
+    JSON.stringify(check.serialized.match(marker) ?? []) !== JSON.stringify(base.serialized.match(marker) ?? [])) return;
   return restored;
+}
+
+export function restoreLegacyInline(ledger: Ledger, text: string): string | undefined {
+  // An enabled dialogue adds wrappers, so its trace cannot equal the disabled
+  // trace. Still reject conflicting successful interpretations explicitly.
+  const dialogue = legacyDialogue(ledger);
+  const results = new Set([restoreInline(ledger, text), dialogue && restoreInline(dialogue, text)]
+    .filter((s): s is string => s !== undefined));
+  return results.size === 1 ? [...results][0] : undefined;
 }
 
 /** An HTML code atom is already an original unit in the core plan. Split only

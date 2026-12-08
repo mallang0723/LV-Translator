@@ -119,7 +119,7 @@ test('dry-run은 현재 방 설정 tail만 조회, 어떤 쓰기도 없음, 메�
   } } as any, { tail: 12, notify() {} });
   const result = await auditLegacy(port, 'room', settings);
   expect(reads).toEqual([['room', { tail: 12 }]]); expect(writes).toBe(0);
-  expect(result.rows).toHaveLength(12); expect(result.counts).toEqual({ inherited: 3, partial: 4, preserved: 5, conflict: 0, migrated: 0, existing: 0, paragraph05: 2 });
+  expect(result.rows).toHaveLength(12); expect(result.counts).toEqual({ inherited: 3, partial: 4, preserved: 5, conflict: 0, migrated: 0, migratedPartial: 0, existing: 0, paragraph05: 2 });
   expect(result.rows.every(r => r.reasons.length > 0)).toBe(true);
   expect(JSON.stringify(rows)).toBe(before);
 });
