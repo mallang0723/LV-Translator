@@ -9,6 +9,7 @@ import { type EmuHandle, type MarinaraStorage, runOriginal } from './runtime';
 import { SHIM_CSS } from './shim-css';
 
 export interface StartOptions {
+  beforeScan?(chatId: string): Promise<unknown> | void;
   trial?: import('./dom-bridge').DomBridgeOptions['trial'];
   ctx?: UUIDContext;
   bridge: HostBridge;
@@ -40,7 +41,7 @@ export function startOriginal(opts: StartOptions): { stop(): void; refreshMessag
   // Before the original starts: it looks for the cache while it starts.
   const removeCache = opts.cache ? installQueryClient(opts.cache) : () => {};
   // When enabled, thinking tags are excluded: added to the tag list the original reads, never to what is saved (adapter/think-tags.ts).
-  const emu = runOriginal({ ctx: opts.ctx, source: opts.source ?? ORIGINAL, bridge: opts.bridge, storage: thinkAwareStorage(opts.storage), activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
+  const emu = runOriginal({ beforeScan: opts.beforeScan, ctx: opts.ctx, source: opts.source ?? ORIGINAL, bridge: opts.bridge, storage: thinkAwareStorage(opts.storage), activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
   return {
     emu,
     refreshMessages: () => dom.scan(),

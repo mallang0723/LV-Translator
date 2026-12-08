@@ -252,6 +252,7 @@ export function setup(ctx: SpindleFrontendContext) {
   }
   let closeCompare: (() => void) | undefined;
   const original = startOriginal({
+    beforeScan: room => store?.rebuildTrial ? call('rebuild.scanAccess', [room]) : undefined,
     trial: { eligible: id => cache.isAssistant(chatId, id), enabled: () => store?.rebuildTrial === true, status: trialLabel,
       compareUnavailable: undefined,
       view: trialView,
@@ -635,7 +636,7 @@ export function setup(ctx: SpindleFrontendContext) {
         if (store?.rebuildTrial) await rebuildForm.save();
         else parseExcludeRules(v.excludeRules);
       } catch (e) {
-        throw new Error(e instanceof ExcludeRuleError ? e.message : '제외 규칙을 확인해 주세요.');
+        throw new Error((store?.rebuildTrial && e instanceof Error) || e instanceof ExcludeRuleError ? e.message : '제외 규칙을 확인해 주세요.');
       }
       const settings: ChatSettings = {
         ...current(),
@@ -658,6 +659,15 @@ export function setup(ctx: SpindleFrontendContext) {
   const offBackend = ctx.onBackendMessage((raw) => {
     const msg = raw as ToFrontend;
     switch (msg?.type) {
+      case 'rebuild_collect': {
+        if (!store?.rebuildTrial) return;
+        const args = [msg.chatId, msg.generationId];
+        void call<boolean>('rebuild.collect.claim', args).then(async granted => {
+          if (granted) await original.emu.collect(msg.chatId, () => store?.rebuildTrial === true
+            ? call<boolean>('rebuild.collect.allowed', args) : false);
+        }).catch(() => notify('warning', 'NPC 자동 수집을 시작하지 못했습니다.'));
+        return;
+      }
       case 'rebuild_view': {
         if (msg.view.rendered) engineSwitch.rendered(msg.view.chatId, msg.view.messageId);
         if (store?.rebuildTrial && msg.view.chatId === chatId) {

@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v19
+// st_translator 0.6.0-v20
 
 // src/adapter/think-tags.ts
 var THINK_TAGS = ["think", "thinking", "reasoning"];
@@ -3406,6 +3406,20 @@ function mountRebuildForm(root, host) {
     freeContextEnabled: form.elements.namedItem("freeContextEnabled")?.checked,
     incomingVoiceEnabled: form.elements.namedItem("incomingVoiceEnabled")?.checked
   });
+  const legacyFields = [["glossary", "glossary"], ["freeContext", "context"], ["incomingVoicePrompt", "voice"]];
+  function syncLegacy(form, acceptScan = false) {
+    const state = states.get(form);
+    for (const [name, key] of legacyFields) {
+      const old = form.querySelector(`[name="${name}"]`);
+      const visible = form.querySelector(`[data-rebuild-guide="${key}"]`);
+      if (!old || !visible)
+        continue;
+      if (acceptScan && state.projected && old.value !== state.projected[key])
+        visible.value = old.value;
+      old.value = visible.value;
+      (state.projected ??= {})[key] = old.value;
+    }
+  }
   const draft = (form) => JSON.stringify([fields(form), form.querySelector("[data-rebuild-rules]")?.value]);
   function paint(form, value, room, preserve = false) {
     const state = states.get(form);
@@ -3414,8 +3428,10 @@ function mountRebuildForm(root, host) {
     if (state.room !== room || host.room() !== room || !host.enabled() || stopped)
       return;
     state.value = value;
-    if (!preserve)
+    if (!preserve) {
       paintGuideFields(form, value.guides, room);
+      syncLegacy(form);
+    }
     const select = form.querySelector("[data-rebuild-sets]");
     const selected = select.value;
     select.replaceChildren(new Option("없음", ""), ...value.guides.sets.map((s) => new Option(s.name, s.id)));
@@ -3541,6 +3557,7 @@ function mountRebuildForm(root, host) {
         form.querySelector(".tpg-savebar").before(section);
         section.addEventListener("input", () => {
           states.get(form).dirty = true;
+          syncLegacy(form);
         });
         section.querySelector("[data-rebuild-load]").addEventListener("click", () => {
           const id = section.querySelector("[data-rebuild-sets]").value;
@@ -3606,8 +3623,11 @@ function mountRebuildForm(root, host) {
     },
     async save() {
       const form = root.querySelector("form.tpg-form");
-      if (!form || !host.enabled() || !states.get(form)?.value)
+      if (!form || !host.enabled())
         return;
+      if (!states.get(form)?.value)
+        throw new Error("설정을 읽는 중입니다. 잠시 뒤 다시 저장해 주세요.");
+      syncLegacy(form, true);
       const rule = form.querySelector("[data-rebuild-rules]").value;
       parseRules(rule);
       const state = states.get(form), room = state.room, request = ++state.request, before = draft(form);
@@ -11917,6 +11937,51 @@ function nativePrompts(host) {
   };
 }
 
+// src/host-emu/scan-hooks.ts
+function connectScanHooks(source) {
+  const patches = [
+    [
+      "  async function collectMaterial(chatId, withMessages = true) {",
+      `  async function collectMaterial(chatId, withMessages = true) {
+    const access = marinara.beforeScan?.(chatId); if (access) await access;`
+    ],
+    ["  function autoCollectTick(chatId) {", "  function autoCollectTick(chatId, allowed = null) {"],
+    [
+      `        if (disposed) return;
+        const speech = await scanChat`,
+      `        if (disposed || (allowed && !(await allowed()))) return;
+        const speech = await scanChat`
+    ],
+    [
+      `        if (disposed) return;
+        const added = await collectApply`,
+      `        if (disposed || (allowed && !(await allowed()))) return;
+        const added = await collectApply`
+    ],
+    [
+      "  const automaticTranslation = createMarinaraAutomaticTranslation({",
+      `  marinara.registerCollect?.(async (chatId, allowed) => {
+    const refresh = async () => {
+      if (!(await allowed())) return false;
+      await configWriteQueue;
+      const value = await marinara.storage.get();
+      if (!(await allowed())) return false;
+      storedConfig = normalizeStoredConfig(value?.config);
+      return true;
+    };
+    if (await refresh()) paragraph.autoCollectTick(chatId, refresh);
+  });
+  const automaticTranslation = createMarinaraAutomaticTranslation({`
+    ]
+  ];
+  for (const [before, after] of patches) {
+    if (source.split(before).length !== 2)
+      throw new Error("스캔 연결 지점을 확인하지 못했습니다.");
+    source = source.replace(before, after);
+  }
+  return source;
+}
+
 // src/host-emu/api.ts
 class ApiError extends Error {
   status;
@@ -12242,7 +12307,12 @@ function runOriginal(opts) {
   const win = shadowWindow(api, doc);
   const cleanups = [watchOnPrimary()];
   const timers = new Set;
+  let collect = async () => {};
   const marinara = {
+    beforeScan: opts.beforeScan,
+    registerCollect: (fn) => {
+      collect = fn;
+    },
     newId: () => newId(opts.ctx),
     extension: { id: EXTENSION_ID },
     storage: guardStorage(opts.storage, opts.storageTimeoutMs ?? STORAGE_TIMEOUT_MS),
@@ -12263,10 +12333,11 @@ function runOriginal(opts) {
       cleanups.push(fn);
     }
   };
-  const run = new Function("marinara", "window", "document", "localStorage", "history", "CSS", opts.source);
+  const run = new Function("marinara", "window", "document", "localStorage", "history", "CSS", opts.beforeScan ? connectScanHooks(opts.source) : opts.source);
   run(marinara, win.proxy, doc, shadowStorage(opts.activeChatId), window.history, window.CSS);
   return {
     installedFetch: () => win.current(),
+    collect: (chatId, allowed) => collect(chatId, allowed),
     cleanup() {
       for (const t of timers) {
         clearTimeout(t);
@@ -12429,7 +12500,7 @@ function startOriginal(opts) {
     }
   });
   const removeCache = opts.cache ? installQueryClient(opts.cache) : () => {};
-  const emu = runOriginal({ ctx: opts.ctx, source: opts.source ?? extension_default, bridge: opts.bridge, storage: thinkAwareStorage(opts.storage), activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
+  const emu = runOriginal({ beforeScan: opts.beforeScan, ctx: opts.ctx, source: opts.source ?? extension_default, bridge: opts.bridge, storage: thinkAwareStorage(opts.storage), activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
   return {
     emu,
     refreshMessages: () => dom.scan(),
@@ -13018,6 +13089,7 @@ function setup(ctx) {
   }
   let closeCompare;
   const original = startOriginal({
+    beforeScan: (room) => store?.rebuildTrial ? call("rebuild.scanAccess", [room]) : undefined,
     trial: {
       eligible: (id) => cache.isAssistant(chatId, id),
       enabled: () => store?.rebuildTrial === true,
@@ -13434,7 +13506,7 @@ function setup(ctx) {
         else
           parseExcludeRules(v.excludeRules);
       } catch (e) {
-        throw new Error(e instanceof ExcludeRuleError ? e.message : "제외 규칙을 확인해 주세요.");
+        throw new Error(store?.rebuildTrial && e instanceof Error || e instanceof ExcludeRuleError ? e.message : "제외 규칙을 확인해 주세요.");
       }
       const settings = {
         ...current(),
@@ -13470,6 +13542,16 @@ function setup(ctx) {
   const offBackend = ctx.onBackendMessage((raw) => {
     const msg = raw;
     switch (msg?.type) {
+      case "rebuild_collect": {
+        if (!store?.rebuildTrial)
+          return;
+        const args = [msg.chatId, msg.generationId];
+        call("rebuild.collect.claim", args).then(async (granted) => {
+          if (granted)
+            await original.emu.collect(msg.chatId, () => store?.rebuildTrial === true ? call("rebuild.collect.allowed", args) : false);
+        }).catch(() => notify("warning", "NPC 자동 수집을 시작하지 못했습니다."));
+        return;
+      }
       case "rebuild_view": {
         if (msg.view.rendered)
           engineSwitch.rendered(msg.view.chatId, msg.view.messageId);

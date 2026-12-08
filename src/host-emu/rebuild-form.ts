@@ -33,7 +33,7 @@ export interface RebuildFormHost {
 }
 /** Augments the preserved settings form; deferred scan/lore controls remain reachable. */
 export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
-  const states = new WeakMap<HTMLFormElement, { room: string; value?: EngineSettings; dirty: boolean; loading: boolean; request: number }>();
+  const states = new WeakMap<HTMLFormElement, { room: string; value?: EngineSettings; dirty: boolean; loading: boolean; request: number; projected?: Record<string, string> }>();
   let stopped = false;
   const hidden = new Map<HTMLElement, boolean>();
   const conceal = (node: HTMLElement | null) => { if (node) { if (!hidden.has(node)) hidden.set(node, node.hidden); node.hidden = true; } };
@@ -45,13 +45,27 @@ export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
     freeContextEnabled: (form.elements.namedItem('freeContextEnabled') as HTMLInputElement)?.checked,
     incomingVoiceEnabled: (form.elements.namedItem('incomingVoiceEnabled') as HTMLInputElement)?.checked,
   });
+  const legacyFields = [['glossary', 'glossary'], ['freeContext', 'context'], ['incomingVoicePrompt', 'voice']] as const;
+  // Scanner selections assign .value and submit without firing input. Compare against
+  // our last projection so only the scanner's changed fields replace the visible draft.
+  function syncLegacy(form: HTMLFormElement, acceptScan = false) {
+    const state = states.get(form)!;
+    for (const [name, key] of legacyFields) {
+      const old = form.querySelector<HTMLTextAreaElement>(`[name="${name}"]`);
+      const visible = form.querySelector<HTMLTextAreaElement>(`[data-rebuild-guide="${key}"]`);
+      if (!old || !visible) continue;
+      if (acceptScan && state.projected && old.value !== state.projected[key]) visible.value = old.value;
+      old.value = visible.value;
+      (state.projected ??= {})[key] = old.value;
+    }
+  }
   const draft = (form: HTMLFormElement) => JSON.stringify([fields(form), form.querySelector<HTMLTextAreaElement>('[data-rebuild-rules]')?.value]);
   function paint(form: HTMLFormElement, value: EngineSettings, room: string, preserve = false) {
     const state = states.get(form);
     if (!state) return;
     if (state.room !== room || host.room() !== room || !host.enabled() || stopped) return;
     state.value = value;
-    if (!preserve) paintGuideFields(form, value.guides, room);
+    if (!preserve) { paintGuideFields(form, value.guides, room); syncLegacy(form); }
     const select = form.querySelector<HTMLSelectElement>('[data-rebuild-sets]')!;
     const selected = select.value;
     select.replaceChildren(new Option('없음', ''), ...value.guides.sets.map(s => new Option(s.name, s.id)));
@@ -132,7 +146,7 @@ export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
         });
         for (const input of Array.from(section.querySelectorAll<HTMLElement>('textarea, select'))) Object.assign(input.style, { display: 'block', width: '100%', boxSizing: 'border-box' });
         form.querySelector('.tpg-savebar')!.before(section);
-        section.addEventListener('input', () => { states.get(form)!.dirty = true; });
+        section.addEventListener('input', () => { states.get(form)!.dirty = true; syncLegacy(form); });
         section.querySelector('[data-rebuild-load]')!.addEventListener('click', () => {
           const id = section.querySelector<HTMLSelectElement>('[data-rebuild-sets]')!.value;
           if (id) void request(form, 'rebuild.settings.load', [id, fields(form)]);
@@ -172,7 +186,9 @@ export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
     },
     async save() {
       const form = root.querySelector<HTMLFormElement>('form.tpg-form');
-      if (!form || !host.enabled() || !states.get(form)?.value) return;
+      if (!form || !host.enabled()) return;
+      if (!states.get(form)?.value) throw new Error('설정을 읽는 중입니다. 잠시 뒤 다시 저장해 주세요.');
+      syncLegacy(form, true);
       const rule = form.querySelector<HTMLTextAreaElement>('[data-rebuild-rules]')!.value;
       parseRules(rule);
       const state = states.get(form)!, room = state.room, request = ++state.request, before = draft(form);

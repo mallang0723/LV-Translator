@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v19
+// st_translator 0.6.0-v20
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -4236,6 +4236,30 @@ var init_migration = __esm(() => {
   init_records();
 });
 
+// src/host-emu/scan-access.ts
+async function checkScanAccess(host, chatId, uid) {
+  const read = async (fn) => {
+    try {
+      return await fn();
+    } catch (error) {
+      const e = error;
+      if (/permission[_ ]denied/i.test(`${e?.code ?? ""} ${e?.message ?? error}`))
+        throw new Error("\uD655\uC7A5 \uAD8C\uD55C(\uCE90\uB9AD\uD130/\uD398\uB974\uC18C\uB098/\uC6D4\uB4DC\uBD81)\uC774 \uAEBC\uC838 \uC788\uC5B4 \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+      return null;
+    }
+  };
+  const chat = await read(() => host.chats.get(chatId, uid));
+  const meta = chat?.metadata ?? {};
+  const ids = (meta.group === true || meta.group === 1) && Array.isArray(meta.character_ids) ? meta.character_ids.filter((id) => typeof id === "string") : chat?.character_id ? [chat.character_id] : [];
+  for (const id of new Set(ids))
+    await read(() => host.characters.get(id, uid));
+  if (typeof meta.persona_id === "string" && meta.persona_id)
+    await read(() => host.personas.get(meta.persona_id, uid));
+  else if (host.personas.getActive)
+    await read(() => host.personas.getActive(uid));
+  await read(() => host.world_books.list({ limit: 200, userId: uid }));
+}
+
 // src/host/bulk.ts
 function exceptionReason(error) {
   const message = error instanceof Error ? error.message : "";
@@ -4764,6 +4788,7 @@ function attachRuntime(api, service, options) {
     const abort = new AbortController;
     active.set(key, abort);
     generationChats.set(key, chat);
+    let collectAfter = false;
     try {
       if (!await options.enabled(event.chatId, uid) || options.automatic && !await options.automatic(event.chatId, uid) || disposed)
         return;
@@ -4772,6 +4797,7 @@ function attachRuntime(api, service, options) {
         return;
       if (service.snapshot(event.chatId, event.messageId, settings, await options.mode(event.chatId, uid), uid)?.cancelled)
         return;
+      collectAfter = true;
       const view = await service.run(event.chatId, event.messageId, settings, await options.mode(event.chatId, uid), abort.signal, event.content, uid, false, true);
       if (!disposed)
         options.present(view);
@@ -4779,8 +4805,15 @@ function attachRuntime(api, service, options) {
       if (!disposed)
         options.notify("\uBC88\uC5ED\uC744 \uC644\uB8CC\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. \uC774\uC5B4\uC11C \uBC88\uC5ED\uC73C\uB85C \uB2E4\uC2DC \uC2DC\uB3C4\uD574 \uC8FC\uC138\uC694.");
     } finally {
-      active.delete(key);
-      generationChats.delete(key);
+      try {
+        if (options.afterGeneration && collectAfter && await options.enabled(event.chatId, uid) && (!options.automatic || await options.automatic(event.chatId, uid)) && !disposed && !abort.signal.aborted && (!options.eligibleEvent || options.eligibleEvent(event, uid)))
+          options.afterGeneration(event, uid);
+      } catch {
+        options.notify("NPC \uC790\uB3D9 \uC218\uC9D1\uC744 \uC2DC\uC791\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.");
+      } finally {
+        active.delete(key);
+        generationChats.delete(key);
+      }
     }
   };
   const offEnd = api.on("GENERATION_ENDED", (event, uid) => {
@@ -6427,7 +6460,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v19";
+var SELF_VERSION = "0.6.0-v20";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;
@@ -6511,12 +6544,14 @@ var generationActive = new Map;
 var stoppedGenerations = new Set;
 var stoppedRooms = new Set;
 var newestGeneration = new Map;
+var pendingCollections = new Map;
 var generationKey = (uid, id) => JSON.stringify([uid, id]);
 spindle.on("GENERATION_STARTED", (payload, uid) => {
   if (payload.generationType === "quiet" || payload.generationType === "impersonate")
     return;
   if (payload?.chatId) {
     generationActive.set(payload.chatId, true);
+    pendingCollections.delete(generationKey(uid, payload.chatId));
     bulkRuntime?.cancel(payload.chatId, uid);
     stoppedRooms.delete(generationKey(uid, payload.chatId));
     if (payload.generationId)
@@ -6656,6 +6691,27 @@ async function emu(uid, msg) {
   if (rebuildAbort)
     emuAborts.set(msg.id, rebuildAbort);
   try {
+    if (msg.op === "rebuild.scanAccess") {
+      if ((await loadStore(uid)).rebuildTrial)
+        await checkScanAccess(spindle, String(msg.args[0]), uid);
+      reply({ ok: true, data: true });
+      return;
+    }
+    if (msg.op === "rebuild.collect.claim") {
+      const chat = String(msg.args[0]), id = String(msg.args[1]), key = generationKey(uid, chat);
+      const store = await loadStore(uid);
+      const granted = store.rebuildTrial && settingsFor(store, chat).autoTranslate && !generationActive.has(chat) && !stoppedRooms.has(key) && pendingCollections.get(key) === id;
+      if (granted)
+        pendingCollections.delete(key);
+      reply({ ok: true, data: !!granted });
+      return;
+    }
+    if (msg.op === "rebuild.collect.allowed") {
+      const chat = String(msg.args[0]), id = String(msg.args[1]), key = generationKey(uid, chat);
+      const store = await loadStore(uid);
+      reply({ ok: true, data: store.rebuildTrial && settingsFor(store, chat).autoTranslate && !generationActive.has(chat) && !stoppedRooms.has(key) && (!newestGeneration.has(key) || newestGeneration.get(key) === id) });
+      return;
+    }
     if (msg.op === "rebuild.input") {
       if (!(await loadStore(uid)).rebuildTrial)
         throw new Error("\uC2DC\uD5D8\uC6A9 \uC0C8 \uCF54\uC5B4\uAC00 \uAEBC\uC838 \uC788\uC2B5\uB2C8\uB2E4.");
@@ -7155,6 +7211,10 @@ function trial() {
   const service = new TranslationHost(port, (view) => send({ type: "rebuild_view", view }, view.userId));
   const runtime = attachRuntime(spindle, service, {
     registerProcessor: false,
+    afterGeneration: (event, uid) => {
+      pendingCollections.set(generationKey(uid, event.chatId), event.generationId);
+      send({ type: "rebuild_collect", chatId: event.chatId, generationId: event.generationId }, uid);
+    },
     prepare: (chat, uid) => port.prepare(chat, uid),
     settings: trialSettings,
     requestSettings: trialRequestSettings,

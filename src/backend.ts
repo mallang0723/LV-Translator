@@ -1,3 +1,4 @@
+import { checkScanAccess } from './host-emu/scan-access';
 import { BulkTranslation, type BulkCards } from './host/bulk';
 import { publicationMetadata } from './host/publication';
 import { assess, settingsSignature, type RecordV1 } from './core/engine';
@@ -140,7 +141,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.6.0-v19';
+const SELF_VERSION = '0.6.0-v20';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -250,11 +251,13 @@ const generationActive = new Map<string, true>();
 const stoppedGenerations = new Set<string>();
 const stoppedRooms = new Set<string>();
 const newestGeneration = new Map<string, string>();
+const pendingCollections = new Map<string, string>();
 const generationKey = (uid: Uid, id: string | undefined) => JSON.stringify([uid, id]);
 spindle.on('GENERATION_STARTED' as never, ((payload: { chatId?: string; generationId?: string; generationType?: string }, uid?: string) => {
   if (payload.generationType === 'quiet' || payload.generationType === 'impersonate') return;
   if (payload?.chatId) {
     generationActive.set(payload.chatId, true);
+    pendingCollections.delete(generationKey(uid, payload.chatId));
     bulkRuntime?.cancel(payload.chatId, uid);
     stoppedRooms.delete(generationKey(uid, payload.chatId));
     if (payload.generationId) newestGeneration.set(generationKey(uid, payload.chatId), payload.generationId);
@@ -396,6 +399,24 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
   const rebuildAbort = ['rebuild.input', 'rebuild.preview', 'rebuild.edit'].includes(msg.op) ? new AbortController() : undefined;
   if (rebuildAbort) emuAborts.set(msg.id, rebuildAbort);
   try {
+    if (msg.op === 'rebuild.scanAccess') {
+      if ((await loadStore(uid)).rebuildTrial) await checkScanAccess(spindle as unknown as EmuHost, String(msg.args[0]), uid);
+      reply({ ok: true, data: true }); return;
+    }
+    if (msg.op === 'rebuild.collect.claim') {
+      const chat = String(msg.args[0]), id = String(msg.args[1]), key = generationKey(uid, chat);
+      const store = await loadStore(uid);
+      const granted = store.rebuildTrial && settingsFor(store, chat).autoTranslate && !generationActive.has(chat) &&
+        !stoppedRooms.has(key) && pendingCollections.get(key) === id;
+      if (granted) pendingCollections.delete(key);
+      reply({ ok: true, data: !!granted }); return;
+    }
+    if (msg.op === 'rebuild.collect.allowed') {
+      const chat = String(msg.args[0]), id = String(msg.args[1]), key = generationKey(uid, chat);
+      const store = await loadStore(uid);
+      reply({ ok: true, data: store.rebuildTrial && settingsFor(store, chat).autoTranslate && !generationActive.has(chat) &&
+        !stoppedRooms.has(key) && (!newestGeneration.has(key) || newestGeneration.get(key) === id) }); return;
+    }
     if (msg.op === 'rebuild.input') {
       if (!(await loadStore(uid)).rebuildTrial) throw new Error('시험용 새 코어가 꺼져 있습니다.');
       const chat = String(msg.args[0] ?? ''), source = String(msg.args[1] ?? '');
@@ -783,6 +804,10 @@ function trial() {
   const service = new TranslationHost(port, view => send({ type: 'rebuild_view', view }, view.userId));
   const runtime = attachRuntime(spindle, service, {
     registerProcessor: false,
+    afterGeneration: (event, uid) => {
+      pendingCollections.set(generationKey(uid, event.chatId), event.generationId);
+      send({ type: 'rebuild_collect', chatId: event.chatId, generationId: event.generationId }, uid);
+    },
     prepare: (chat, uid) => port.prepare(chat, uid),
     settings: trialSettings,
     requestSettings: trialRequestSettings,

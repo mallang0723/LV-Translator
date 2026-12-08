@@ -173,6 +173,7 @@ export interface RuntimeOptions {
   requestSettings?(chatId: string, messageId: string, userId?: string): Promise<Settings>;
   enabled(chatId: string, userId?: string): Promise<boolean>;
   eligibleEvent?(event: GenerationEndedPayloadDTO, userId?: string): boolean;
+  afterGeneration?(event: GenerationEndedPayloadDTO, userId?: string): void;
   automatic?(chatId: string, userId?: string): Promise<boolean>;
   mode(chatId: string, userId?: string): DisplayMode | Promise<DisplayMode>;
   /** Stage 3 attaches this state and its continuation action to the host message action area. */
@@ -228,15 +229,24 @@ export function attachRuntime(api: Pick<SpindleAPI, 'on' | 'registerMessageConte
     remember(key);
     const abort = new AbortController();
     active.set(key, abort); generationChats.set(key, chat);
+    let collectAfter = false;
     try {
       if (!(await options.enabled(event.chatId, uid)) || (options.automatic && !(await options.automatic(event.chatId, uid))) || disposed) return;
       const settings = await (options.requestSettings ? options.requestSettings(event.chatId, event.messageId, uid) : options.settings(event.chatId, uid));
       if (disposed || abort.signal.aborted || (options.eligibleEvent && !options.eligibleEvent(event, uid))) return;
       if (service.snapshot(event.chatId, event.messageId, settings, await options.mode(event.chatId, uid), uid)?.cancelled) return;
+      collectAfter = true;
       const view = await service.run(event.chatId, event.messageId, settings, await options.mode(event.chatId, uid), abort.signal, event.content, uid, false, true);
       if (!disposed) options.present(view);
     } catch { if (!disposed) options.notify('번역을 완료하지 못했습니다. 이어서 번역으로 다시 시도해 주세요.'); }
-    finally { active.delete(key); generationChats.delete(key); }
+    finally {
+      try {
+        if (options.afterGeneration && collectAfter && await options.enabled(event.chatId, uid) &&
+            (!options.automatic || await options.automatic(event.chatId, uid)) && !disposed && !abort.signal.aborted &&
+            (!options.eligibleEvent || options.eligibleEvent(event, uid))) options.afterGeneration(event, uid);
+      } catch { options.notify('NPC 자동 수집을 시작하지 못했습니다.'); }
+      finally { active.delete(key); generationChats.delete(key); }
+    }
   };
   const offEnd = api.on('GENERATION_ENDED', (event, uid) => { void end(event, uid); });
   const offStop = api.on('GENERATION_STOPPED', (event, uid) => { const key = JSON.stringify([uid, event.generationId]); remember(key); stoppedChats.add(chatKey(event.chatId, uid)); for (const [running, abort] of active) if (generationChats.get(running) === chatKey(event.chatId, uid)) abort.abort(); });

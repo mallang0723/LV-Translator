@@ -1,3 +1,4 @@
+import { connectScanHooks } from './scan-hooks';
 import { newId, type UUIDContext } from '../uuid';
 // Runs the original Translation Tools 1.10.0 `extension.js` with build-time UUID anchors inside Lumiverse.
 // The original is a Marinara "personal extension": a script body that expects a `marinara` object, the page's
@@ -19,6 +20,7 @@ export interface MarinaraStorage {
 export interface EmuOptions {
   /** The text of the original `extension.js`. */
   source: string;
+  beforeScan?(chatId: string): Promise<unknown> | void;
   ctx?: UUIDContext;
   bridge: HostBridge;
   storage: MarinaraStorage;
@@ -33,6 +35,7 @@ export interface EmuHandle {
   /** The shadowed `window.fetch` the original installed (null if it did not). */
   installedFetch(): typeof fetch | null;
   cleanup(): void;
+  collect(chatId: string, allowed: () => boolean | Promise<boolean>): Promise<void>;
 }
 
 const MESSAGE_BY_ID = /^\[data-message-id="((?:[^"\\]|\\.)*)"\]$/;
@@ -120,7 +123,10 @@ export function runOriginal(opts: EmuOptions): EmuHandle {
   const win = shadowWindow(api, doc);
   const cleanups: Array<() => unknown> = [watchOnPrimary()];
   const timers = new Set<ReturnType<typeof setTimeout>>();
+  let collect: EmuHandle['collect'] = async () => {};
   const marinara = {
+    beforeScan: opts.beforeScan,
+    registerCollect: (fn: EmuHandle['collect']) => { collect = fn; },
     newId: () => newId(opts.ctx),
     extension: { id: EXTENSION_ID },
     storage: guardStorage(opts.storage, opts.storageTimeoutMs ?? STORAGE_TIMEOUT_MS),
@@ -142,11 +148,12 @@ export function runOriginal(opts: EmuOptions): EmuHandle {
     },
   };
   // The original is a script body whose free names are exactly these.
-  const run = new Function('marinara', 'window', 'document', 'localStorage', 'history', 'CSS', opts.source);
+  const run = new Function('marinara', 'window', 'document', 'localStorage', 'history', 'CSS', opts.beforeScan ? connectScanHooks(opts.source) : opts.source);
   // `CSS` is passed on purpose: a host bundle may declare its own top-level `CSS` constant that would hide the platform's.
   run(marinara, win.proxy, doc, shadowStorage(opts.activeChatId), window.history, window.CSS);
   return {
     installedFetch: () => win.current(),
+    collect: (chatId, allowed) => collect(chatId, allowed),
     cleanup() {
       for (const t of timers) {
         clearTimeout(t);
