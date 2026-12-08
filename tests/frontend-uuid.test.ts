@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { version } from '../package.json';
 import { readFileSync, readdirSync } from 'node:fs';
 import { applyAnchors, LEGACY_UUID_PATCHES, patchLegacyAssembly, patchOriginal, UUID_PATCHES } from '../scripts/patches.mjs';
 import { newId, type UUIDContext } from '../src/uuid';
@@ -19,7 +20,7 @@ describe('frontend UUID compatibility', () => {
     for (const file of files) {
       const source = readFileSync(new URL(file, dist), 'utf8');
       expect(source).not.toMatch(blocked);
-      expect(source).toContain('0.5.12');
+      expect(source).toContain(version);
       expect(source).toContain('marinara.newId()');
     }
   });

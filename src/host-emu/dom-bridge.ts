@@ -1,3 +1,4 @@
+import { createTrialAction } from './trial-action';
 // Gives the original (written against Marinara's DOM) the anchors it looks for, on Lumiverse's DOM:
 //   [data-message-id]                  already on every Lumiverse message                    (no change needed)
 //   .mari-message-content              the rendered message body  = Lumiverse [data-component="MessageContent"]
@@ -219,7 +220,10 @@ function makeRegexActionForwarder(watchers: Map<View, () => void>) {
 const EXAMPLES: Record<string, string> = { '원문 (예: Marinara)': '원문 (예: Lumiverse)', '번역 (예: 마리나라)': '번역 (예: 루미버스)' };
 
 function swapExamples(root: ParentNode, swapped: Map<HTMLInputElement, string>): void {
-  for (const input of Array.from(root.querySelectorAll<HTMLInputElement>('input[data-pair="a"], input[data-pair="b"]'))) {
+  const selector = 'input[data-pair="a"], input[data-pair="b"]';
+  const inputs = Array.from(root.querySelectorAll<HTMLInputElement>(selector));
+  if (root instanceof HTMLInputElement && root.matches(selector)) inputs.unshift(root);
+  for (const input of inputs) {
     const next = EXAMPLES[input.getAttribute('placeholder') ?? ''];
     if (!next) continue;
     swapped.set(input, input.placeholder);
@@ -516,6 +520,9 @@ export interface DomBridge {
 }
 
 export interface DomBridgeOptions {
+  trial?: { compareUnavailable?: string; eligible?(id: string): boolean; enabled(): boolean; run(id: string): Promise<string>; status(id: string): string;
+    view?(id: string): import('../host/service').View | undefined; action?(id: string, action: import('./trial-action').MessageAction): Promise<void> };
+
   /** The heal is on (default) unless this answers false; asked each time, so the setting takes effect without a reload. */
   healEnabled?: () => boolean;
   /**
@@ -529,6 +536,7 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
   let timer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
   const added = new Set<Element>();
+  const trialActions = new WeakMap<Element, ReturnType<typeof createTrialAction>>();
   const shadowObservers = new Map<ShadowRoot, MutationObserver>();
   const swapped = new Map<HTMLInputElement, string>();
   const autoTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -557,6 +565,38 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
   }
 
   function tag(message: Element): void {
+    if (options.trial?.enabled() && options.trial.eligible?.(message.getAttribute('data-message-id') ?? '') !== false) {
+      for (const node of Array.from(message.querySelectorAll('.mari-message-content, .mari-message-actions'))) node.classList.remove('mari-message-content', 'mari-message-actions', 'ptx-hidden');
+      for (const node of Array.from(message.querySelectorAll('[data-ptx-hidden]'))) node.removeAttribute('data-ptx-hidden');
+      for (const node of Array.from(message.querySelectorAll('.ptx-view, .ptx-bar, [data-ptx-host-button]'))) {
+        if (!node.hasAttribute('data-rebuild-bar')) node.remove();
+      }
+      const row = findActionRow(message), id = message.getAttribute('data-message-id');
+      const body = message.querySelector('[data-component="MessageContent"]');
+      if (!row || !id || !body) return;
+      let action = trialActions.get(message);
+      if (!action || action.button.parentElement !== row || action.status.parentElement !== body.parentElement) {
+        action?.button.remove(); action?.status.remove(); action?.bar?.remove(); action?.cancel?.remove();
+        action = createTrialAction(body, row, row.querySelector<HTMLButtonElement>('button') ?? undefined,
+          TRANSLATE_SVG, () => options.trial!.run(id), options.trial.action ? {
+            compareUnavailable: options.trial!.compareUnavailable, view: () => options.trial!.view?.(id), run: action => options.trial!.action!(id, action),
+          } : undefined);
+        trialActions.set(message, action);
+      }
+      // Remove stale duplicates from older scans or recycled virtual rows.
+      for (const node of Array.from(message.querySelectorAll('[data-rebuild-translate], [data-rebuild-status], [data-rebuild-bar], [data-rebuild-cancel]'))) {
+        if (node !== action.button && node !== action.status && node !== action.bar && node !== action.cancel) node.remove();
+      }
+      if (body.nextElementSibling !== action.status) body.after(action.status);
+      if (action.bar && action.status.nextElementSibling !== action.bar) action.status.after(action.bar);
+      action.update(options.trial.status(id));
+      return;
+    }
+    message.querySelector('[data-rebuild-translate]')?.remove();
+    message.querySelector('[data-rebuild-status]')?.remove();
+    message.querySelector('[data-rebuild-cancel]')?.remove();
+    message.querySelector('[data-rebuild-bar]')?.remove();
+    trialActions.delete(message);
     for (const body of Array.from(message.querySelectorAll('[data-component="MessageContent"]'))) {
       if (body.closest('[data-message-id]') === message && !body.classList.contains('mari-message-content')) {
         body.classList.add('mari-message-content');
@@ -584,7 +624,23 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
 
   function scan(): void {
     if (destroyed) return;
-    for (const m of Array.from(root.querySelectorAll('[data-message-id]'))) tag(m);
+    const seen = new Map<string, Element>();
+    for (const m of Array.from(root.querySelectorAll('[data-message-id]'))) {
+      const id = m.getAttribute('data-message-id');
+      // The virtual row and its card may share an id. The outer row owns the UI.
+      if (options.trial?.enabled() && id && options.trial.eligible?.(id) !== false) {
+        const owner = seen.get(id);
+        if (owner) {
+          if (!owner.contains(m)) {
+            for (const node of Array.from(m.querySelectorAll('[data-rebuild-translate], [data-rebuild-status], [data-rebuild-bar], [data-rebuild-cancel]'))) node.remove();
+            trialActions.delete(m);
+          }
+          continue;
+        }
+        seen.set(id, m);
+      }
+      tag(m);
+    }
     swapExamples(root, swapped);
     // Same rule as in an island's mirror (mirrorHtml): decoration hidden from readers is not text to translate, in a plain message too.
     for (const el of Array.from(root.querySelectorAll<HTMLElement>('.mari-message-content [aria-hidden="true"]:not([translate])'))) {
@@ -608,7 +664,16 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
       scan();
     }, 60);
   };
-  const observer = new MutationObserver(queue);
+  const observer = new MutationObserver((records) => {
+    if (destroyed) return;
+    // Observer microtasks run before paint; the debounced scan would expose the original examples first.
+    for (const record of records) {
+      for (const node of Array.from(record.addedNodes)) {
+        if (node instanceof Element && root.contains(node)) swapExamples(node, swapped);
+      }
+    }
+    queue();
+  });
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
   scan();
   const noticeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -645,6 +710,7 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
         d.removeAttribute('translate');
         d.removeAttribute(DECOR);
       }
+      for (const el of Array.from(root.querySelectorAll('[data-rebuild-translate], [data-rebuild-status], [data-rebuild-bar], [data-rebuild-cancel]'))) el.remove();
       for (const el of added) {
         if (el.hasAttribute('data-ptx-host-button')) el.remove();
         else el.classList.remove('mari-message-content', 'mari-message-actions');

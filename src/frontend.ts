@@ -1,3 +1,9 @@
+import { openRebuildCompare } from './host-emu/rebuild-compare';
+import { startPocketCards } from './host/pocket';
+import { draftStillCurrent } from './host/input';
+import { mountRebuildForm } from './host-emu/rebuild-form';
+import type { EngineSettings } from './host/settings';
+import { createRenderWatch } from './host/render-watch';
 import type { UUIDContext } from './uuid';
 // Frontend: settings tab, per-message translation controls, outgoing message translation
 // (the message create request is translated before it leaves the browser, like Marinara),
@@ -10,6 +16,7 @@ import {
   DEFAULT_SETTINGS,
   settingsFor,
   type Store,
+  type TrialFields,
   type ToBackend,
   type ToFrontend,
   type UserBundle,
@@ -70,6 +77,8 @@ const PANEL_CSS = `
 .stt-sticky.stt-unsaved { border-top: 2px solid var(--lumiverse-warning, #c90); background: color-mix(in srgb, var(--lumiverse-warning, #c90) 22%, color-mix(in srgb, var(--lumiverse-bg, Canvas) 94%, transparent)); padding: 8px; border-radius: 8px; }
 .stt-unsaved-note { flex: 1 1 100%; font-weight: 700; color: var(--lumiverse-warning, #c90); }
 .stt-unsaved-note[hidden] { display: none; }
+[data-rebuild-compare], [data-rebuild-compare] * { box-sizing: border-box; }
+[data-rebuild-cancel][hidden], [data-rebuild-bar][hidden], [data-rebuild-bar] button[hidden] { display: none !important; }
 /* Phones and touch screens: readable text (15px+) and tap targets of 44px+. */
 @media (max-width: 768px), (pointer: coarse) {
   .stt-panel, .stt-modal, .stt-note { font-size: 15px; }
@@ -105,6 +114,7 @@ const ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke
 
 export function setup(ctx: SpindleFrontendContext) {
   let store: Store | null = null;
+  let trialFields: TrialFields | undefined;
   let connections: ConnectionSummary[] = [];
   let link: 'none' | 'ok' | 'incompatible' = 'none';
   let chatId: string | null = null;
@@ -145,21 +155,23 @@ export function setup(ctx: SpindleFrontendContext) {
   // The message view, the bar, the 대조·수정 window, the per-paragraph 다시 번역, the scans and the settings screen are the
   // original's own code, run whole. Here only the entrance is provided: the host calls it asks for go to the backend.
 
-  const rpc = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  const rpc = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; progress?: (missing: number) => void }>();
   let rpcCounter = 0;
   // Lumiverse hands every backend reply to every open page of the user, so a bare counter ("e1", "e2"...) collides between two tabs
   // (or a reloaded page) and a reply meant for one page settles another page's call. The id carries a per-page random part.
   const rpcPage = Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
-  const call = <T,>(op: string, args: unknown[], signal?: AbortSignal): Promise<T> => {
+  const call = <T,>(op: string, args: unknown[], signal?: AbortSignal, progress?: (missing: number) => void): Promise<T> => {
     const id = `e${rpcPage}.${++rpcCounter}`;
     return new Promise<T>((resolve, reject) => {
-      rpc.set(id, { resolve: resolve as (v: unknown) => void, reject });
+      if (signal?.aborted) { reject(new Error('번역을 취소했습니다.')); return; }
+      const abort = () => {
+        rpc.delete(id); toBackend({ type: 'emu_cancel', id });
+        reject(Object.assign(new Error('번역을 취소했습니다.'), { name: 'AbortError' }));
+      };
+      const cleanup = () => signal?.removeEventListener('abort', abort);
+      rpc.set(id, { resolve: value => { cleanup(); resolve(value as T); }, reject: error => { cleanup(); reject(error); }, progress });
+      signal?.addEventListener('abort', abort, { once: true });
       toBackend({ type: 'emu', id, op, args });
-      signal?.addEventListener('abort', () => {
-        rpc.delete(id);
-        toBackend({ type: 'emu_cancel', id });
-        reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-      }, { once: true });
     });
   };
   const CONTEXT_READ_TAIL = 40;
@@ -198,16 +210,62 @@ export function setup(ctx: SpindleFrontendContext) {
   };
   const emuStorage: MarinaraStorage = {
     get: () => call('storage.get', []),
-    patch: (p) => call('storage.patch', [p]),
+    patch: async (p) => { const result = await call<Record<string, unknown>>('storage.patch', [p]); rebuildForm.changed(); return result; },
   };
+  let pocket: ReturnType<typeof startPocketCards> | undefined;
+  const manualCards = new Set<string>();
+  const renderWatch = createRenderWatch({
+    invalidate: ctx.display?.invalidate ? vars => ctx.display?.invalidate(vars) : undefined,
+    changed: () => { original.refreshMessages(); pocket?.scan(); },
+  });
+  const trialView = (id: string) => {
+    const view = renderWatch.view(chatId, id);
+    return view && pocket ? pocket.decorate(id, view) : view;
+  };
+  const trialLabel = (id: string) => {
+    const view = trialView(id);
+    if (view?.attempted && !view.original && !view.translating && view.status.includes('카드 ')) return `${view.status} · 이어서 번역`;
+    return renderWatch.label(chatId, id);
+  };
+  async function runMessageAction(id: string, action: 'primary' | 'continue' | 'retranslate' | 'clear') {
+    if (renderWatch.isGenerating(chatId ?? '', id)) return;
+    const before = trialView(id);
+    const requested = action === 'primary' && before?.attempted && !before.original && before.status.includes('카드 ') ? 'continue' : action;
+    manualCards.add(id);
+    try {
+      const view = await call<import('./host/service').View>('rebuild.action', [chatId, id, requested]);
+      if (store?.rebuildTrial && view.chatId === chatId) {
+        renderWatch.receive(view);
+        if (action !== 'clear' && !view.original && !view.cancelled) await pocket?.run(id);
+        else pocket?.scan();
+      }
+    } finally { manualCards.delete(id); }
+
+  }
+  let closeCompare: (() => void) | undefined;
   const original = startOriginal({
+    trial: { eligible: id => cache.isAssistant(chatId, id), enabled: () => store?.rebuildTrial === true, status: trialLabel,
+      compareUnavailable: undefined,
+      view: trialView,
+      action: async (id, action) => {
+        if (action === 'compare') {
+          const room = chatId; if (!room) return;
+          closeCompare?.();
+          closeCompare = await openRebuildCompare(document, room, id, { call, current: () => chatId === room && store?.rebuildTrial === true, saved: view => renderWatch.receive(view) });
+        } else if (action === 'cancel') {
+          pocket?.cancel(id);
+          renderWatch.receive(await call<import('./host/service').View>('rebuild.cancel', [chatId, id]));
+        } else await runMessageAction(id, action);
+      },
+      run: async id => { await runMessageAction(id, 'primary'); return trialLabel(id); },
+    },
     ctx: ctx as SpindleFrontendContext & UUIDContext,
     bridge,
     cache,
     storage: emuStorage,
     activeChatId: () => chatId,
     addStyle: (css) => ctx.dom.addStyle(css),
-    healOffscreen: () => (store ? current().healOffscreen : true),
+    healOffscreen: () => (store?.rebuildTrial ? false : store ? current().healOffscreen : true),
   });
   const visible = watchVisibleMessages({
     chat: () => chatId,
@@ -220,6 +278,24 @@ export function setup(ctx: SpindleFrontendContext) {
   });
   const settingsElement = createSettingsHost();
   const settingsHost = { element: settingsElement, ...nativePrompts(settingsElement) };
+  let cardDiagnostic = '';
+  const showCardDiagnostic = () => {
+    for (const node of Array.from(settingsHost.element.querySelectorAll<HTMLElement>('[data-lv-card-diagnostic]'))) {
+      if (node.textContent !== cardDiagnostic) node.textContent = cardDiagnostic;
+      if (node.hidden !== !cardDiagnostic) node.hidden = !cardDiagnostic;
+    }
+  };
+  pocket = startPocketCards({
+    document, enabled: () => store?.rebuildTrial === true && store.translateCards === true,
+    chat: () => chatId, messageId: anchor => ctx.dom.getMessageId(anchor),
+    view: id => renderWatch.view(chatId, id), generating: id => renderWatch.isGenerating(chatId ?? '', id),
+    request: async (chat, id, source, cards) => {
+      const view = await call<import('./host/service').View>('rebuild.cards', [chat, id, source, cards]);
+      if (store?.rebuildTrial && chatId === chat) renderWatch.receive(view);
+    },
+    changed: () => original.refreshMessages(),
+    diagnostic: text => { cardDiagnostic = text; showCardDiagnostic(); },
+  });
   const driver = new GenerationDriver(hub, () => original.emu.installedFetch(), (text, error) => console.warn(`[translator] ${text}`, error));
 
   /** Lumiverse sends every generation event to every open page; one page takes each generation and replays it into the original. */
@@ -238,6 +314,7 @@ export function setup(ctx: SpindleFrontendContext) {
     ctx.events.on('GENERATION_STARTED', (payload) => {
       const p = payload as { generationId?: string; chatId?: string; generationType?: string; targetMessageId?: string } | null;
       if (!p?.chatId || !p.generationId) return;
+      if (store?.rebuildTrial) { renderWatch.generationStarted({ ...p, chatId: p.chatId, generationId: p.generationId }); return; }
       const { generationId, chatId: forChat } = p;
       // The held end of the previous reply goes first: the original's stream for this chat must close before the next generation opens its own.
       flushHeldEnd(forChat);
@@ -251,7 +328,9 @@ export function setup(ctx: SpindleFrontendContext) {
     }),
     ctx.events.on('GENERATION_ENDED', (payload) => {
       const p = payload as { generationId?: string; chatId?: string; messageId?: string; content?: string; error?: string; generationType?: string } | null;
-      if (!p?.chatId || !p.generationId || !leased.delete(p.generationId)) return;
+      if (!p?.chatId || !p.generationId) return;
+      if (store?.rebuildTrial) { renderWatch.generationEnded({ ...p, chatId: p.chatId, generationId: p.generationId }); return; }
+      if (!leased.delete(p.generationId)) return;
       const ended = { chatId: p.chatId, messageId: p.messageId, content: p.content, error: p.error, generationType: p.generationType };
       // The original reads a message's cells from the screen when it can (an off-screen message is split from its source text, which does not
       // match the cells the view keys). The reply is on screen now or a moment from now: give it up to a few seconds to draw before replaying the end.
@@ -266,14 +345,17 @@ export function setup(ctx: SpindleFrontendContext) {
     }),
     ctx.events.on('GENERATION_STOPPED', (payload) => {
       const p = payload as { generationId?: string; chatId?: string } | null;
-      if (!p?.chatId || !p.generationId || !leased.delete(p.generationId)) return;
+      if (!p?.chatId || !p.generationId) return;
+      if (store?.rebuildTrial) { renderWatch.generationStopped({ chatId: p.chatId, generationId: p.generationId }); return; }
+      if (!leased.delete(p.generationId)) return;
       driver.stopped(p.chatId);
     }),
   ];
 
   /** "내 메시지 번역": the original's own /api/translate handling (its 유저 입력 번역 프롬프트, 단어장, 기타 지침, 이전 대화), with the LV exclude rules on top. */
-  async function translateText(text: string, forChat: string): Promise<string> {
+  async function translateText(text: string, forChat: string, signal?: AbortSignal, progress?: (missing: number) => void): Promise<string> {
     await sendHint(forChat);
+    if (store?.rebuildTrial) return call<string>('rebuild.input', [forChat, text], signal, progress);
     const fetchOriginal = original.emu.installedFetch();
     if (!fetchOriginal) throw new Error('번역 도구가 아직 시작되지 않았습니다.');
     const settings = store ? settingsFor(store, forChat) : DEFAULT_SETTINGS;
@@ -313,6 +395,8 @@ export function setup(ctx: SpindleFrontendContext) {
   function resetChat(next: string | null): void {
     // Before the original sees the new chat id (it reads it from here): the old chat's prompt must not stay in its fields.
     if (next !== chatId) {
+      pocket?.reset();
+      renderWatch.clear();
       settingsHost.reset();
       visible.reset();
     }
@@ -371,30 +455,38 @@ export function setup(ctx: SpindleFrontendContext) {
 
   const draftRoot = ctx.ui.mount('chat_input_tools_right');
   let draftBusy = false;
+  let draftAbort: AbortController | undefined;
+  let draftRemaining: { room: string; source: string; missing: number } | undefined;
 
   function renderDraftButton(): void {
     draftRoot.replaceChildren();
     if (!chatId || !current().showDraftButton) return;
-    const b = button(draftBusy ? '번역 중…' : '번역', () => void translateDraft(), '', `입력한 글을 ${current().modelLanguage}로 번역합니다`);
+    const remaining = store?.rebuildTrial && draftRemaining?.room === chatId && draftRemaining.source === document.querySelector<HTMLTextAreaElement>('textarea[name="chat-message"]')?.value ? draftRemaining.missing : 0;
+    const b = button(draftBusy ? '번역 중…' : remaining ? `${remaining}개 문단 미번역 · 이어서 번역` : '번역', () => void translateDraft(), '', `입력한 글을 ${current().modelLanguage}로 번역합니다`);
     b.disabled = draftBusy;
     draftRoot.append(b);
+    if (draftBusy && store?.rebuildTrial) draftRoot.append(button('취소', () => draftAbort?.abort()));
   }
 
   async function translateDraft(): Promise<void> {
     const ta = document.querySelector<HTMLTextAreaElement>('textarea[name="chat-message"]');
     if (!ta || !chatId || !ta.value.trim()) return;
-    draftBusy = true;
+    const before = { room: chatId, source: ta.value, enabled: store?.rebuildTrial === true };
+    draftBusy = true; draftAbort = new AbortController();
     renderDraftButton();
     try {
-      const translated = await translateText(ta.value, chatId);
+      const translated = await translateText(before.source, before.room, draftAbort.signal, missing => { draftRemaining = { room: before.room, source: before.source, missing }; });
+      if (before.enabled && !draftStillCurrent(before, { room: chatId, source: ta.value, enabled: store?.rebuildTrial === true, connected: ta.isConnected })) {
+        notify('warning', '입력한 글이나 방이 바뀌어 번역 결과를 넣지 않았습니다.'); return;
+      }
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(ta, translated);
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       ta.focus();
-      lastDraftTranslation = translated.trim();
+      lastDraftTranslation = translated.trim(); draftRemaining = undefined;
     } catch (e) {
       notify('error', `번역 실패: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      draftBusy = false;
+      draftBusy = false; draftAbort = undefined;
       renderDraftButton();
     }
   }
@@ -465,13 +557,38 @@ export function setup(ctx: SpindleFrontendContext) {
       ready: true,
       chatKey: chatId ?? '',
       hasChat: !!chatId,
-      values: { connectionId, modelLanguage: s.modelLanguage, myLanguage: s.myLanguage, batchChars: s.batchChars, autoTranslate: s.autoTranslate, translateMyMessages: s.translateMyMessages, showDraftButton: s.showDraftButton, healOffscreen: s.healOffscreen, excludeThinking: store.excludeThinking, protectHtml: s.protectHtml, protectCode: s.protectCode, excludeRules: s.excludeRules, bundleId, voice: { from: s.voiceFrom, backupSaved: s.voiceBackupSaved, backupPrompt: s.voiceBackupPrompt, backupEnabled: s.voiceBackupEnabled } },
+      trialFields,
+      values: { rebuildTrial: store.rebuildTrial ?? false, translateCards: store.translateCards ?? false, rebuildTail: store.rebuildTail ?? 20, rebuildRepairs: store.rebuildRepairs ?? 1, connectionId, modelLanguage: s.modelLanguage, myLanguage: s.myLanguage, batchChars: s.batchChars, autoTranslate: s.autoTranslate, translateMyMessages: s.translateMyMessages, showDraftButton: s.showDraftButton, healOffscreen: s.healOffscreen, excludeThinking: store.excludeThinking, protectHtml: s.protectHtml, protectCode: s.protectCode, excludeRules: s.excludeRules, bundleId, voice: { from: s.voiceFrom, backupSaved: s.voiceBackupSaved, backupPrompt: s.voiceBackupPrompt, backupEnabled: s.voiceBackupEnabled } },
       connections: options,
       connectionNote: note,
       linkNote: link === 'none' ? '' : link === 'ok' ? '기억 서재와 연동 중: 번역 결과와 이 방의 단어장을 기억 서재에 공개합니다.' : '기억 서재와 연동 규격 버전이 달라 연동을 쓰지 않습니다. 두 확장을 모두 최신으로 올려 주세요.',
       bundles: store.userBundles.map((b) => ({ id: b.id, name: b.name, glossary: b.glossary, freeContext: b.freeContext, incomingVoicePrompt: b.incomingVoicePrompt })),
     };
   }
+
+  const rebuildForm = mountRebuildForm(settingsHost.element, {
+    enabled: () => store?.rebuildTrial === true,
+    room: () => chatId ?? '',
+    call: (op, args) => call<EngineSettings>(op, args),
+    confirmDelete: async name => (await ctx.ui.showConfirm({ title: '묶음 삭제', message: `"${name}" 묶음을 삭제할까요? 방에 불러온 내용은 남습니다.`, variant: 'danger', confirmLabel: '삭제' })).confirmed,
+    edit: (set, save) => {
+      const modal = ctx.ui.showModal({ title: set.name ? '묶음 편집' : '새 묶음으로 저장', width: Math.min(680, window.innerWidth - 32), persistent: true });
+      const name = el('input', { value: set.name, placeholder: '묶음 이름' });
+      const glossary = el('textarea', { value: set.glossary, spellcheck: false });
+      const context = el('textarea', { value: set.context, spellcheck: false });
+      const voice = el('textarea', { value: set.voice, spellcheck: false });
+      modal.root.replaceChildren(el('div', { class: 'stt-modal stt-bundle-editor' }, [
+        el('label', {}, ['이름', name]), el('label', {}, ['단어집', glossary]),
+        el('label', {}, ['추가 지침', context]), el('label', {}, ['대사 지침', voice]),
+        button('저장', async () => {
+          if (!name.value.trim()) return notify('warning', '묶음 이름을 입력해 주세요.');
+          try {
+            await save({ ...set, name: name.value, glossary: glossary.value, context: context.value, voice: voice.value, freeContextEnabled: !!context.value.trim(), incomingVoiceEnabled: !!voice.value.trim() }); modal.dismiss();
+          } catch { notify('error', '설정을 저장하지 못했습니다. 입력값은 창에 남겨 두었습니다.'); }
+        }), button('취소', () => modal.dismiss()),
+      ]));
+    },
+  });
 
   const lvForm: LvForm = mountLvForm(settingsHost.element, {
     state: lvState,
@@ -488,7 +605,8 @@ export function setup(ctx: SpindleFrontendContext) {
     },
     async save(v: LvValues) {
       try {
-        parseExcludeRules(v.excludeRules);
+        if (store?.rebuildTrial) await rebuildForm.save();
+        else parseExcludeRules(v.excludeRules);
       } catch (e) {
         throw new Error(e instanceof ExcludeRuleError ? e.message : '제외 규칙을 확인해 주세요.');
       }
@@ -499,11 +617,11 @@ export function setup(ctx: SpindleFrontendContext) {
         bundleId: v.bundleId, connectionId: v.connectionId,
         voiceFrom: v.voice.from, voiceBackupSaved: v.voice.backupSaved, voiceBackupPrompt: v.voice.backupPrompt, voiceBackupEnabled: v.voice.backupEnabled,
       };
-      await call('lv.save', [{ chatId, settings, asDefault: v.asDefault, connectionId: v.connectionId, excludeThinking: v.excludeThinking }]);
+      await call('lv.save', [{ chatId, settings, asDefault: v.asDefault, connectionId: v.connectionId, excludeThinking: v.excludeThinking, rebuildTrial: v.rebuildTrial, translateCards: v.translateCards, rebuildTail: v.rebuildTail, rebuildRepairs: v.rebuildRepairs }]);
       if (store) store.excludeThinking = v.excludeThinking;
     },
   });
-  const renderPanel = () => lvForm.refresh();
+  const renderPanel = () => { lvForm.refresh(); rebuildForm.refresh(); showCardDiagnostic(); };
 
   const action = ctx.ui.registerInputBarAction({ id: 'open-translator', label: '번역 설정' });
   const offAction = action.onClick(() => tab.activate());
@@ -513,12 +631,25 @@ export function setup(ctx: SpindleFrontendContext) {
   const offBackend = ctx.onBackendMessage((raw) => {
     const msg = raw as ToFrontend;
     switch (msg?.type) {
+      case 'rebuild_view': {
+        if (store?.rebuildTrial && msg.view.chatId === chatId) {
+          const previous = renderWatch.view(chatId, msg.view.messageId);
+          renderWatch.receive(msg.view, msg.reason);
+          void pocket?.afterView(previous, msg.view, current().autoTranslate && !manualCards.has(msg.view.messageId), msg.reason === 'snapshot');
+        }
+        return;
+      }
       case 'state': {
         store = msg.store;
+        trialFields = msg.trialFields;
+        if (!store.rebuildTrial) renderWatch.clear();
         connections = msg.connections;
         link = msg.link ?? 'none';
         renderPanel();
+        pocket?.scan();
         renderDraftButton();
+        original.refreshMessages();
+        if (store.rebuildTrial && chatId) void call('rebuild.prepare', [chatId]).catch(() => {});
         return;
       }
       case 'msg_event': {
@@ -526,6 +657,7 @@ export function setup(ctx: SpindleFrontendContext) {
         else cache.remove(msg.chatId, msg.messageId);
         return;
       }
+      case 'rebuild_input_progress': { rpc.get(msg.requestId)?.progress?.(msg.missing); return; }
       case 'emu_result': {
         const waiter = rpc.get(msg.id);
         if (!waiter) return;
@@ -545,8 +677,12 @@ export function setup(ctx: SpindleFrontendContext) {
   return () => {
     clearInterval(routeTimer);
     document.removeEventListener('visibilitychange', onVisible);
+    closeCompare?.(); draftAbort?.abort();
+    rebuildForm.stop();
     lvForm.stop();
     visible.destroy();
+    pocket?.stop();
+    renderWatch.clear();
     original.stop();
     offEvents.forEach((off) => off());
     for (const held of heldEnds.values()) held.abort.abort();

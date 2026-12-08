@@ -147,6 +147,10 @@ export interface Note {
 }
 
 export interface Store {
+  rebuildTrial?: boolean;
+  translateCards?: boolean;
+  rebuildTail?: number;
+  rebuildRepairs?: number;
   /** Per-user setting, shared by all chats; missing values default to on. */
   excludeThinking: boolean;
   version: 1;
@@ -159,6 +163,9 @@ export interface Store {
   defaults: ChatSettings;
   chats: Record<string, ChatSettings>;
 }
+
+/** Values shown only by the new engine form, independently of the active engine. */
+export type TrialFields = Pick<Store, 'translateCards' | 'rebuildTail' | 'rebuildRepairs'> & { rooms?: Record<string, { autoTranslate: boolean; connectionId: string }> };
 
 export const CONTEXT_MESSAGE_COUNT_MIN = 1;
 export const CONTEXT_MESSAGE_COUNT_MAX = 10;
@@ -286,7 +293,7 @@ export function normalizeStore(value: unknown): Store {
     seen.add(id);
     userPresets.push({ id, name, prompt });
   }
-  return { version: 1, excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes) as Note[], defaults, chats };
+  return { version: 1, rebuildTrial: raw.rebuildTrial === true, translateCards: raw.translateCards === true, rebuildTail: Number.isSafeInteger(raw.rebuildTail) && raw.rebuildTail! > 0 ? raw.rebuildTail : 20, rebuildRepairs: Number.isSafeInteger(raw.rebuildRepairs) && raw.rebuildRepairs! >= 0 ? raw.rebuildRepairs : 1, excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes) as Note[], defaults, chats };
 }
 
 export function settingsFor(store: Store, chatId: string | null): ChatSettings {
@@ -413,7 +420,9 @@ export type ToBackend =
 
 // backend -> frontend
 export type ToFrontend =
-  | { type: 'state'; store: Store; connections: ConnectionSummary[]; /** Link with the memory extension: not installed, working, or a contract version we do not share. */ link?: 'none' | 'ok' | 'incompatible' }
+  | { type: 'rebuild_view'; view: import('./host/service').View; reason?: import('./host/render-watch').ViewReason }
+  | { type: 'rebuild_input_progress'; requestId: string; missing: number }
+  | { type: 'state'; store: Store; trialFields?: TrialFields; connections: ConnectionSummary[]; /** Link with the memory extension: not installed, working, or a contract version we do not share. */ link?: 'none' | 'ok' | 'incompatible' }
   | { type: 'emu_result'; id: string; ok: boolean; data?: unknown; error?: string; status?: number }
   /** A message changed (edit, swipe, new, deleted) after the page read it: the page's message cache (src/host-emu/message-cache.ts) follows. `row` is the original's message row (src/host-emu/backend-ops.ts eventRow). */
   | { type: 'msg_event'; chatId: string; kind: 'upsert'; row: unknown }

@@ -1,8 +1,18 @@
+import { assess, settingsSignature, type RecordV1 } from './core/engine';
+import { planSource } from './core/units';
 // Backend worker: settings, the host stand-in for the original Translation Tools 1.10.0 (src/host-emu), the memory
 // extension's side of the record (LV-TX v1) and the one-time reading of 0.4.0 translations.
 
 declare const spindle: import('lumiverse-spindle-types').SpindleAPI;
 
+import { spindlePort, attachRuntime } from './host/spindle';
+import { requestContext } from './host/context';
+import { translateInput } from './host/input';
+import { SettingsRepository, legacyProjection, engineScope, ensureRoom, type EngineSettings } from './host/settings';
+import { roomFields, editGuides } from './core/guides';
+import { TranslationHost } from './host/service';
+import { parseRules } from './core/rules';
+import type { Settings as CoreSettings } from './core/engine';
 import { hostCaps } from './adapter/host';
 import { appliedMark, deleteMark, deleteSeen, reconcileTt, repairedKeys, shiftAfterDelete } from './adapter/swipe-repair';
 import { classifyPeer, glossaryText, handshake, PEER_ID, type PeerState, planGlossary, PROVIDES } from './adapter/contract';
@@ -32,8 +42,29 @@ const userKey = (uid: Uid) => uid ?? '';
 // ---- store ----
 
 const stores = new Map<string, Store>();
+const newSettings = new Map<string, SettingsRepository>();
+const configBaselines = new Map<string, ReturnType<typeof legacyProjection>>();
+const switchingOff = new Set<string>();
+function settingsRepo(uid: Uid) {
+  let repo = newSettings.get(userKey(uid));
+  if (!repo) {
+    repo = new SettingsRepository({
+      getJson: path => spindle.userStorage.getJson(path, { fallback: null, userId: uid }),
+      setJson: (path, value) => spindle.userStorage.setJson(path, value, { indent: 2, userId: uid }),
+    });
+    newSettings.set(userKey(uid), repo);
+  }
+  return repo;
+}
+
 
 async function loadStore(uid: Uid): Promise<Store> {
+  const saved = await settingsRepo(uid).existing();
+  if (saved?.enabled) return { ...saved.lv, rebuildTrial: true };
+  const legacy = await loadLegacyStore(uid);
+  return saved ? { ...legacy, rebuildTrial: false } : legacy;
+}
+async function loadLegacyStore(uid: Uid): Promise<Store> {
   const cached = stores.get(userKey(uid));
   if (cached) return cached;
   const raw = await spindle.userStorage.getJson<unknown>(STORE_PATH, { fallback: null, userId: uid });
@@ -44,6 +75,10 @@ async function loadStore(uid: Uid): Promise<Store> {
 
 async function saveStore(uid: Uid, store: Store): Promise<Store> {
   const clean = normalizeStore(store);
+  if (clean.rebuildTrial) {
+    await settingsRepo(uid).update(v => { v.lv = clean; v.enabled = true; return v; });
+    return clean;
+  }
   await spindle.userStorage.setJson(STORE_PATH, clean, { indent: 2, userId: uid });
   stores.set(userKey(uid), clean);
   return clean;
@@ -64,7 +99,11 @@ async function connections(uid: Uid): Promise<ConnectionSummary[]> {
 
 async function sendState(uid: Uid): Promise<void> {
   const store = await loadStore(uid);
-  send({ type: 'state', store, connections: await connections(uid), link: await peerState() }, uid);
+  // Hidden ON-only fields must not be seeded from OFF defaults on every reopen.
+  // Keep the active legacy store intact; this projection is only for the form.
+  const trial = (await settingsRepo(uid).existing())?.lv ?? store;
+  const trialFields = { translateCards: trial.translateCards, rebuildTail: trial.rebuildTail, rebuildRepairs: trial.rebuildRepairs, rooms: Object.fromEntries(['', ...Object.keys(trial.chats)].map(room => { const s = settingsFor(trial, room || null); return [room, { autoTranslate: s.autoTranslate, connectionId: s.connectionId }]; })) };
+  send({ type: 'state', store, trialFields, connections: await connections(uid), link: await peerState() }, uid);
 }
 
 function errorText(e: unknown): string {
@@ -89,6 +128,7 @@ const voiceRebases = new Map<string, VoiceRebase[]>();
 const configCache = new Map<string, { at: number; value: TtConfig }>();
 
 async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
+  if ((await loadStore(uid)).rebuildTrial) return legacyProjection(await settingsRepo(uid).read());
   const cached = configCache.get(userKey(uid));
   if (!fresh && cached && Date.now() - cached.at < 3_000) return cached.value;
   const value = ((await spindle.userStorage.getJson<unknown>(TT_CONFIG_PATH, { fallback: null, userId: uid })) ?? {}) as TtConfig;
@@ -98,7 +138,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.5.12';
+const SELF_VERSION = '0.6.0-v12';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -138,6 +178,7 @@ try {
  * original loads because its next save would otherwise overwrite what is added here; never replaces a glossary the original already has.
  */
 async function migrateGlossary(uid: Uid): Promise<void> {
+  if ((await loadStore(uid)).rebuildTrial) return;
   try {
     const file = await readTtConfig(uid, true);
     const store = await loadStore(uid);
@@ -146,7 +187,7 @@ async function migrateGlossary(uid: Uid): Promise<void> {
     let next = planGlossaryMigration(file as Record<string, unknown>, store, at);
     const rest = planScopeMigration(next ?? (file as Record<string, unknown>), store, at);
     if (rest) next = rest;
-    if (!next) return;
+    if (!next || (await loadStore(uid)).rebuildTrial) return;
     await spindle.userStorage.setJson(TT_CONFIG_PATH, next, { indent: 2, userId: uid });
     configCache.set(userKey(uid), { at: Date.now(), value: next as TtConfig });
   } catch (e) {
@@ -204,14 +245,27 @@ function hintFor(uid: Uid, chatId: string): ConnectionHint {
 /** Chats with a generation running: the original asks (`/generate/status`) before it translates a missed reply. */
 const generationActive = new Map<string, true>();
 
-spindle.on('GENERATION_STARTED' as never, ((payload: { chatId?: string }) => {
-  if (payload?.chatId) generationActive.set(payload.chatId, true);
+const stoppedGenerations = new Set<string>();
+const stoppedRooms = new Set<string>();
+const newestGeneration = new Map<string, string>();
+const generationKey = (uid: Uid, id: string | undefined) => JSON.stringify([uid, id]);
+spindle.on('GENERATION_STARTED' as never, ((payload: { chatId?: string; generationId?: string; generationType?: string }, uid?: string) => {
+  if (payload.generationType === 'quiet' || payload.generationType === 'impersonate') return;
+  if (payload?.chatId) {
+    generationActive.set(payload.chatId, true);
+    stoppedRooms.delete(generationKey(uid, payload.chatId));
+    if (payload.generationId) newestGeneration.set(generationKey(uid, payload.chatId), payload.generationId);
+  }
 }) as never);
-spindle.on('GENERATION_STOPPED' as never, ((payload: { chatId?: string }) => {
-  if (payload?.chatId) generationActive.delete(payload.chatId);
+spindle.on('GENERATION_STOPPED' as never, ((payload: { chatId?: string; generationId?: string }, uid?: string) => {
+  if (payload?.chatId) { generationActive.delete(payload.chatId); stoppedRooms.add(generationKey(uid, payload.chatId)); }
+  if (payload.generationId) stoppedGenerations.add(generationKey(uid, payload.generationId));
 }) as never);
-spindle.on('GENERATION_ENDED' as never, ((payload: { chatId?: string }) => {
-  if (payload?.chatId) generationActive.delete(payload.chatId);
+spindle.on('GENERATION_ENDED' as never, ((payload: { chatId?: string; generationId?: string }, uid?: string) => {
+  if (payload?.chatId) {
+    generationActive.delete(payload.chatId);
+    void loadStore(uid).then(store => { if (store.rebuildTrial && !stoppedGenerations.has(generationKey(uid, payload.generationId)) && !stoppedRooms.has(generationKey(uid, payload.chatId)) && (!newestGeneration.has(generationKey(uid, payload.chatId)) || newestGeneration.get(generationKey(uid, payload.chatId)) === payload.generationId)) return trial().runtime.ended(payload as never, uid); }).catch(() => {});
+  }
 }) as never);
 
 // ---- `pub` follows the visible swipe (swipe, edit) ----
@@ -241,7 +295,7 @@ async function refreshPub(uid: Uid, chatId: string, raw: { id?: string; content?
   if (want) merged.pub = want;
   else delete merged.pub;
   const patch = hostCaps(spindle).metadataPatch ? { metadata_patch: { [METADATA_KEY]: merged } } : { metadata: { ...(meta ?? {}), [METADATA_KEY]: merged } };
-  await (spindle.chat.updateMessage as unknown as (id: string, mid: string, patch: Record<string, unknown>) => Promise<void>)(chatId, raw.id, patch);
+  await legacyUpdate(uid, chatId, raw.id, patch);
 }
 
 /**
@@ -271,7 +325,7 @@ async function realignAfterDelete(uid: Uid, chatId: string, raw: Record<string, 
   const swipeId = Number.isInteger(msg.swipe_id) ? (msg.swipe_id as number) : 0;
   const changed = repairedKeys(TT_KEY, next, meta, { content: String(msg.content ?? ''), swipeId }, proj, appliedMark(mark, next));
   const patch = hostCaps(spindle).metadataPatch ? { metadata_patch: changed } : { metadata: { ...(meta ?? {}), ...changed } };
-  await (spindle.chat.updateMessage as unknown as (id: string, mid: string, patch: Record<string, unknown>) => Promise<void>)(chatId, raw.id, patch);
+  await legacyUpdate(uid, chatId, raw.id, patch);
 }
 
 /** Wide reads of old messages (src/host-emu/backend-ops.ts WideReads), shared by the stand-in's calls and kept current from the events below. */
@@ -318,6 +372,7 @@ spindle.on('MESSAGE_DELETED' as never, ((payload: { chatId?: string; messageId?:
 
 // ---- host stand-in for the original screens ----
 
+const inputRecords = new Map<string, RecordV1>();
 const emuAborts = new Map<string, AbortController>();
 /** Generations a page has taken over (Lumiverse sends each event to every open page; one page replays it). */
 const leasedGenerations = new Set<string>();
@@ -325,8 +380,112 @@ const legacySkipped = new Set<string>();
 
 async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<void> {
   const reply = (r: { ok: boolean; data?: unknown; error?: string; status?: number }) => send({ type: 'emu_result', id: msg.id, ...r }, uid);
+  const rebuildAbort = ['rebuild.input', 'rebuild.preview', 'rebuild.edit'].includes(msg.op) ? new AbortController() : undefined;
+  if (rebuildAbort) emuAborts.set(msg.id, rebuildAbort);
   try {
+    if (msg.op === 'rebuild.input') {
+      if (!(await loadStore(uid)).rebuildTrial) throw new Error('시험용 새 코어가 꺼져 있습니다.');
+      const chat = String(msg.args[0] ?? ''), source = String(msg.args[1] ?? '');
+      if (!chat || !source.trim()) throw new Error('번역할 글을 입력해 주세요.');
+      const value = await settingsRepo(uid).read(), scope = engineScope(value, chat), own = settingsFor(value.lv, chat);
+      const abort = rebuildAbort!;
+      try {
+        const settings = { ...await trialSettings(chat, uid), direction: 'outgoing' as const, targetLanguage: own.modelLanguage,
+          presetId: scope.outgoingPresetId || 'builtin-inherit', chatPrompt: own.outgoingPrompt };
+        const prepared = await requestContext(spindle, value, settings, chat, uid);
+        const inputKey = JSON.stringify([uid, chat]);
+        const previous = inputRecords.get(inputKey);
+        const resume = previous?.source === source && previous.signature === settingsSignature(prepared) ? previous : undefined;
+        const text = await translateInput(source, prepared, { signal: abort.signal,
+          onProgress: record => {
+            inputRecords.set(inputKey, record);
+            const assessment = assess(planSource(source, prepared.rules), record);
+            send({ type: 'rebuild_input_progress', requestId: msg.id, missing: assessment.missing }, uid);
+          },
+          complete: (request, signal) => trial().port.complete(request, signal, uid, chat) }, resume);
+        inputRecords.delete(inputKey);
+        if (!(await loadStore(uid)).rebuildTrial) throw new Error('번역 설정이 바뀌어 원문을 유지했습니다.');
+        reply({ ok: true, data: text });
+      } finally { emuAborts.delete(msg.id); }
+      return;
+    }
+    if (msg.op.startsWith('rebuild.settings.')) {
+      if (!(await loadStore(uid)).rebuildTrial) throw new Error('시험용 새 코어가 꺼져 있습니다.');
+      const repo = settingsRepo(uid), room = String(msg.args[0] ?? '');
+      let value: EngineSettings;
+      switch (msg.op) {
+        case 'rebuild.settings.get': value = ensureRoom(await repo.read(), room); break;
+        case 'rebuild.settings.load': value = await repo.loadGuide(room, String(msg.args[1]), msg.args[2] as never); break;
+        case 'rebuild.settings.choose':
+          if (!['original', 'applied'].includes(String(msg.args[1]))) throw new Error('지침을 선택해 주세요.');
+          value = await repo.chooseGuide(room, msg.args[1] as 'original' | 'applied', msg.args[2] as never); break;
+        case 'rebuild.settings.set': value = await repo.saveGuide(msg.args[1] as never); break;
+        case 'rebuild.settings.delete': value = await repo.deleteGuide(String(msg.args[1])); break;
+        case 'rebuild.settings.save':
+          parseRules(String(msg.args[2]));
+          value = await repo.update(v => { ensureRoom(v, room); v.guides = editGuides(v.guides, room, msg.args[1] as never); v.rules[room] = String(msg.args[2]); return v; }); break;
+        default: throw new Error('설정 동작을 확인해 주세요.');
+      }
+      reply({ ok: true, data: value });
+      if (room && msg.op !== 'rebuild.settings.get') void publishGlossary(uid, room);
+      return;
+    }
+    if (msg.op === 'rebuild.cards') {
+      const [chat, id, source, cards] = msg.args;
+      if (typeof chat !== 'string' || typeof id !== 'string' || typeof source !== 'string' ||
+        !Array.isArray(cards) || !cards.every(c => Array.isArray(c) && c.every(t => typeof t === 'string'))) throw new Error('카드 글자를 확인해 주세요.');
+      const allowed = async () => {
+        const store = await loadStore(uid);
+        return store.rebuildTrial === true && store.translateCards === true && !generationActive.has(chat);
+      };
+      if (!(await allowed())) throw new Error('생성 종료 뒤 카드 번역 설정을 확인해 주세요.');
+      const view = await trial().service.runCards(chat, id, source, cards, await trialRequestSettings(chat, id, uid), await trialMode(chat, uid), allowed, uid);
+      send({ type: 'rebuild_view', view }, uid); reply({ ok: true, data: view }); return;
+    }
+    if (['rebuild.cancel', 'rebuild.run', 'rebuild.prepare', 'rebuild.action', 'rebuild.compare', 'rebuild.preview', 'rebuild.edit'].includes(msg.op)) {
+      const store = await loadStore(uid);
+      if (!store.rebuildTrial) throw new Error('시험용 새 코어가 꺼져 있습니다.');
+      const chatId = String(msg.args[0] ?? '');
+      if (!chatId) throw new Error('채팅을 선택해 주세요.');
+      if (msg.op === 'rebuild.cancel') {
+        const view = await trial().service.cancel(chatId, String(msg.args[1]), await trialSettings(chatId, uid), await trialMode(chatId, uid), uid);
+        send({ type: 'rebuild_view', view }, uid); reply({ ok: true, data: view }); return;
+      }
+      if (msg.op === 'rebuild.compare' || msg.op === 'rebuild.preview' || msg.op === 'rebuild.edit') {
+        const id = String(msg.args[1] ?? ''), settings = await trialRequestSettings(chatId, String(msg.args[1] ?? ''), uid), mode = await trialMode(chatId, uid);
+        const service = trial().service;
+        if (msg.op === 'rebuild.compare') reply({ ok: true, data: await service.compare(chatId, id, settings, uid) });
+        else if (msg.op === 'rebuild.preview') {
+          if (!Array.isArray(msg.args[3]) || !(msg.args[3] as unknown[]).every(v => typeof v === 'string')) throw new Error('문단을 선택해 주세요.');
+          const abort = rebuildAbort!;
+          try { reply({ ok: true, data: await service.preview(chatId, id, String(msg.args[2]), msg.args[3] as string[], settings, uid, abort.signal) }); }
+          finally { emuAborts.delete(msg.id); }
+        } else {
+          if (!msg.args[3] || typeof msg.args[3] !== 'object' || !Object.values(msg.args[3]).every(v => typeof v === 'string')) throw new Error('번역문을 확인해 주세요.');
+          const options = msg.args[4] as { ai?: Record<string, string>; syncSource?: boolean } | undefined;
+          if (options?.ai && (typeof options.ai !== 'object' || !Object.values(options.ai).every(v => typeof v === 'string'))) throw new Error('미리보기 번역문을 확인해 주세요.');
+          const abort = rebuildAbort!;
+          try {
+            const view = await service.edit(chatId, id, String(msg.args[2]), msg.args[3] as Record<string, string>, settings, mode, uid, { ai: options?.ai, syncSource: options?.syncSource === true, signal: abort.signal });
+            send({ type: 'rebuild_view', view }, uid); reply({ ok: true, data: view });
+          } finally { emuAborts.delete(msg.id); }
+        }
+        return;
+      }
+      if (msg.op === 'rebuild.prepare') { await prepareTrial(chatId, uid); reply({ ok: true, data: true }); }
+      else {
+        const settings = await trialRequestSettings(chatId, String(msg.args[1] ?? ''), uid), mode = await trialMode(chatId, uid);
+        const action = msg.args[2];
+        if (msg.op === 'rebuild.action' && !['primary', 'continue', 'retranslate', 'clear'].includes(String(action))) throw new Error('메시지 동작을 확인해 주세요.');
+        const view = msg.op === 'rebuild.action'
+          ? await trial().service.action(chatId, String(msg.args[1] ?? ''), action as 'primary' | 'continue' | 'retranslate' | 'clear', settings, mode, uid)
+          : await trial().service.run(chatId, String(msg.args[1] ?? ''), settings, mode, undefined, undefined, uid);
+        send({ type: 'rebuild_view', view }, uid); reply({ ok: true, data: view });
+      }
+      return;
+    }
     if (msg.op === 'lease') {
+      if ((await loadStore(uid)).rebuildTrial) { reply({ ok: true, data: false }); return; }
       const id = String(msg.args[0] ?? '');
       const granted = !!id && !leasedGenerations.has(id);
       if (granted) {
@@ -338,9 +497,35 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
     }
     if (msg.op === 'lv.save') {
       // Our own settings, saved by the original form's one save button (src/host-emu/lv-form.ts). Answers only once they are stored.
-      const arg = (msg.args[0] ?? {}) as { chatId?: string | null; settings?: unknown; asDefault?: boolean; connectionId?: string; excludeThinking?: boolean };
+      const arg = (msg.args[0] ?? {}) as { chatId?: string | null; settings?: unknown; asDefault?: boolean; connectionId?: string; excludeThinking?: boolean; rebuildTrial?: boolean; translateCards?: boolean; rebuildTail?: number; rebuildRepairs?: number };
       const chatId = typeof arg.chatId === 'string' && arg.chatId ? arg.chatId : null;
       const store = await loadStore(uid);
+      if (store.rebuildTrial || arg.rebuildTrial === true) {
+        const enabled = arg.rebuildTrial ?? store.rebuildTrial === true;
+        await settingsRepo(uid).update(v => {
+          v.enabled = enabled;
+          if (enabled) {
+            // The submitted form is authoritative, including values equal to the OFF defaults.
+            const settings = normalizeSettings(arg.settings, store.defaults, []);
+            if (typeof arg.connectionId === 'string') settings.connectionId = arg.connectionId;
+            if (chatId) v.lv.chats[chatId] = settings; else v.lv.defaults = settings;
+            if (arg.asDefault) {
+              v.lv.defaults = { ...settings };
+              if (chatId && v.guides.rooms[chatId]) v.guides.rooms[''] = structuredClone(v.guides.rooms[chatId]!);
+              if (chatId && v.rules[chatId] !== undefined) v.rules[''] = v.rules[chatId]!;
+            }
+            v.lv.rebuildTrial = true;
+            if (typeof arg.translateCards === 'boolean') v.lv.translateCards = arg.translateCards;
+            if (Number.isSafeInteger(arg.rebuildTail) && arg.rebuildTail! > 0) v.lv.rebuildTail = arg.rebuildTail;
+            if (Number.isSafeInteger(arg.rebuildRepairs) && arg.rebuildRepairs! >= 0) v.lv.rebuildRepairs = arg.rebuildRepairs;
+          }
+          return v;
+        });
+        if (!enabled) { switchingOff.add(userKey(uid)); trialRuntime?.runtime.cancelUser(uid); }
+        trialRuntime?.port.reset(uid);
+        reply({ ok: true, data: true }); await sendState(uid); return;
+      }
+
       const settings = normalizeSettings(arg.settings, store.defaults, store.userBundles);
       const id = typeof arg.connectionId === 'string' ? arg.connectionId.trim() : settings.connectionId;
       settings.connectionId = id;
@@ -349,6 +534,11 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       if (arg.asDefault && chatId) store.defaults = { ...settings, voiceFrom: '', voiceBackupSaved: false, voiceBackupPrompt: '', voiceBackupEnabled: false };
       else if (!chatId) store.defaults = settings;
       else store.defaults = { ...store.defaults, connectionId: id };
+      if (typeof arg.rebuildTrial === 'boolean') store.rebuildTrial = arg.rebuildTrial;
+      if (Number.isSafeInteger(arg.rebuildTail) && arg.rebuildTail! > 0) store.rebuildTail = arg.rebuildTail;
+      if (Number.isSafeInteger(arg.rebuildRepairs) && arg.rebuildRepairs! >= 0) store.rebuildRepairs = arg.rebuildRepairs;
+      if (!store.rebuildTrial) trialRuntime?.runtime.cancelUser(uid);
+      trialRuntime?.port.reset(uid);
       if (typeof arg.excludeThinking === 'boolean') store.excludeThinking = arg.excludeThinking;
       await saveStore(uid, store);
       reply({ ok: true, data: true });
@@ -356,12 +546,31 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       return;
     }
     if (msg.op === 'storage.get') {
+      if ((await loadStore(uid)).rebuildTrial) {
+        const value = legacyProjection(await settingsRepo(uid).read());
+        configBaselines.set(userKey(uid), structuredClone(value));
+        reply({ ok: true, data: value }); return;
+      }
       await migrateGlossary(uid);
-      reply({ ok: true, data: { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      const value = { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking };
+      configBaselines.set(userKey(uid), structuredClone(value) as ReturnType<typeof legacyProjection>);
+      reply({ ok: true, data: value });
       return;
     }
     if (msg.op === 'storage.patch') {
+      if (switchingOff.delete(userKey(uid))) {
+        reply({ ok: true, data: { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking } }); return;
+      }
+      const patchNew = async () => {
+        const value = legacyProjection(await settingsRepo(uid).patchLegacy(msg.args[0], configBaselines.get(userKey(uid))));
+        configBaselines.set(userKey(uid), structuredClone(value));
+        reply({ ok: true, data: value });
+        const open = lastChat.get(userKey(uid)); if (open) void publishGlossary(uid, open);
+      };
+      if ((await loadStore(uid)).rebuildTrial) { await patchNew(); return; }
       const prev = await readTtConfig(uid, true);
+      // A pending legacy read may finish after the engine switch has been saved.
+      if ((await loadStore(uid)).rebuildTrial) { await patchNew(); return; }
       const next = { ...prev, ...((msg.args[0] ?? {}) as Record<string, unknown>) };
       // The original saves its whole in-memory config: a bundle edit made since it loaded must not be undone by it.
       const pending = voiceRebases.get(userKey(uid));
@@ -375,7 +584,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       return;
     }
     const bridge = createEmuBridge({
-      host: spindle as unknown as EmuHost,
+      host: trialRuntime ? { ...spindle, chat: { ...spindle.chat, updateMessage: (chat: string, id: string, patch: Record<string, unknown>) => legacyUpdate(uid, chat, id, patch) } } as unknown as EmuHost : spindle as unknown as EmuHost,
       uid,
       metadataPatch: hostCaps(spindle).metadataPatch,
       signalFor: (id) => emuAborts.get(id)?.signal,
@@ -388,7 +597,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
         } catch {
           // no connection at all: the original then shows its own "번역 연결을 지정해 주세요" message
         }
-        return { connectionId, myLanguage: settings.myLanguage, autoTranslate: settings.autoTranslate, outgoingPrompt: settings.outgoingPrompt, incomingPrompt: settings.incomingPrompt };
+        return { connectionId, myLanguage: settings.myLanguage, autoTranslate: store.rebuildTrial ? false : settings.autoTranslate, outgoingPrompt: settings.outgoingPrompt, incomingPrompt: settings.incomingPrompt };
       },
       wide: wideReads,
       keptTags: async () => keptTagNames((await readTtConfig(uid)).config?.paragraph?.keepTags, (await loadStore(uid)).excludeThinking),
@@ -421,7 +630,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
     }
   } catch (e) {
     reply({ ok: false, error: friendlyError(errorText(e)), status: (e as { status?: number })?.status });
-  }
+  } finally { if (rebuildAbort) emuAborts.delete(msg.id); }
 }
 
 // ---- frontend messages ----
@@ -441,6 +650,7 @@ async function handle(msg: ToBackend, uid: Uid): Promise<void> {
       hints.set(userKey(uid), h);
       if (msg.chatId) lastChat.set(userKey(uid), msg.chatId);
       if (msg.open && msg.chatId) void publishGlossary(uid, msg.chatId);
+      if (msg.chatId && (await loadStore(uid)).rebuildTrial) void prepareTrial(msg.chatId, uid, msg.open === true).catch(() => {});
       return;
     }
     case 'save_connection': {
@@ -463,12 +673,19 @@ async function handle(msg: ToBackend, uid: Uid): Promise<void> {
       return;
     }
     case 'save_bundle': {
-      const store = await loadStore(uid);
+      const store = structuredClone(await loadStore(uid));
       const oldPrompt = store.userBundles.find((b) => b.id === msg.bundle.id)?.incomingVoicePrompt ?? null;
       const saved = saveBundle(store, msg.bundle);
+      const saveNew = async () => {
+        await settingsRepo(uid).saveGuide({ id: saved.id, name: saved.name, glossary: saved.glossary,
+          context: saved.freeContext, voice: saved.incomingVoicePrompt });
+        await sendState(uid);
+      };
+      if (store.rebuildTrial) { await saveNew(); return; }
       if (oldPrompt !== null && oldPrompt !== saved.incomingVoicePrompt) {
         // The rooms that use the bundle hold its 대사 지침 in the original's own scope (tt-config.json): change it there.
         const prev = await readTtConfig(uid, true);
+        if ((await loadStore(uid)).rebuildTrial) { await saveNew(); return; }
         const tt = structuredClone(prev);
         const done = reapplyBundleVoice(store, tt as never, saved, oldPrompt);
         if (done.length) {
@@ -508,3 +725,65 @@ spindle.onFrontendMessage((payload, userId) => {
   });
 });
 
+
+
+// Trial binding: all work is gated by the saved per-user switch (default false).
+let trialRuntime: { port: ReturnType<typeof spindlePort>; service: TranslationHost; runtime: ReturnType<typeof attachRuntime> } | undefined;
+async function legacyUpdate(uid: Uid, chat: string, id: string, patch: Record<string, unknown>) {
+  if (trialRuntime) return trialRuntime.port.writeLegacy(chat, id, patch, uid);
+  await spindle.chat.updateMessage(chat, id, patch);
+}
+function trial() {
+  if (trialRuntime) return trialRuntime;
+  const port = spindlePort(spindle, {
+    tail: async uid => (await loadStore(uid)).rebuildTail ?? 20,
+    connection: async (chatId, uid) => ({ id: effectiveConnectionId(await loadStore(uid), chatId), hint: hintFor(uid, chatId) }),
+    notify: message => spindle.log.warn(`[translator] ${message}`),
+  });
+  const service = new TranslationHost(port, view => send({ type: 'rebuild_view', view }, view.userId));
+  const runtime = attachRuntime(spindle, service, {
+    settings: trialSettings,
+    requestSettings: trialRequestSettings,
+    enabled: async (_chat, uid) => (await loadStore(uid)).rebuildTrial === true,
+    automatic: async (chat, uid) => !stoppedRooms.has(generationKey(uid, chat)) && settingsFor(await loadStore(uid), chat).autoTranslate,
+    eligibleEvent: (event, uid) => !stoppedGenerations.has(generationKey(uid, event.generationId)) && !stoppedRooms.has(generationKey(uid, event.chatId)) &&
+      (!newestGeneration.has(generationKey(uid, event.chatId)) || newestGeneration.get(generationKey(uid, event.chatId)) === event.generationId),
+    mode: trialMode,
+    present: view => send({ type: 'rebuild_view', view }, view.userId),
+    notify: message => spindle.log.warn(`[translator] ${message}`),
+  });
+  trialRuntime = { port, service, runtime };
+  return trialRuntime;
+}
+async function trialSettings(chatId: string, uid?: string): Promise<CoreSettings> {
+  const value = ensureRoom(await settingsRepo(uid).read(), chatId), own = settingsFor(value.lv, chatId);
+  const scope = engineScope(value, chatId);
+  const rules = parseRules(value.rules[chatId] ?? value.rules[''] ?? '');
+  if (scope.incomingPresetId === 'builtin-korean-style-keep-model-dialogue' && !rules.some(r => r.kind === 'paired-dialogue')) rules.push({ kind: 'paired-dialogue' });
+  return { targetLanguage: own.myLanguage, direction: 'incoming', presetId: scope.incomingPresetId || 'builtin-inherit',
+    customPresets: value.config.presets as CoreSettings['customPresets'], chatPrompt: own.incomingPrompt, batchChars: own.batchChars || 6000,
+    repairAttempts: value.lv.rebuildRepairs ?? 1, rules, guides: roomFields(value.guides, chatId).values,
+    prefill: value.config.paragraph.prefill ?? '' };
+}
+
+async function trialRequestSettings(chat: string, id: string, uid?: string): Promise<CoreSettings> {
+  return requestContext(spindle, await settingsRepo(uid).read(), await trialSettings(chat, uid), chat, uid, id);
+}
+async function trialMode(_chatId: string, uid?: string): Promise<import('./host/display').DisplayMode> {
+  const cfg = (await readTtConfig(uid)).config as Record<string, any> | undefined;
+  return cfg?.paragraph?.viewMode === 'both' ? 'together' : 'translation';
+}
+async function prepareTrial(chatId: string, uid?: string, recover = false) {
+  const rows = await trial().port.prepare(chatId, uid), settings = await trialSettings(chatId, uid), mode = await trialMode(chatId, uid);
+  for (const row of rows) {
+    trial().service.observe(row, uid);
+    if (row.isUser) continue;
+    const view = trial().service.snapshot(chatId, row.id, settings, mode, uid);
+    if (view) send({ type: 'rebuild_view', view, reason: 'snapshot' }, uid);
+  }
+  if (recover && !generationActive.has(chatId) && !stoppedRooms.has(generationKey(uid, chatId))) {
+    const own = settingsFor(await loadStore(uid), chatId);
+    const latest = rows.findLast(row => !row.isUser);
+    if (latest && own.autoTranslate && own.healOffscreen) await trial().runtime.catchUp(chatId, latest.id, latest.content, uid);
+  }
+}

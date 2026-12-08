@@ -44,6 +44,10 @@ export class MessageCache {
     return this.chats.get(chatId)?.get(id);
   }
 
+  isAssistant(chatId: string | null, id: string): boolean {
+    return !!chatId && this.row(chatId, id)?.role === 'assistant';
+  }
+
   size(chatId: string): number {
     return this.chats.get(chatId)?.size ?? 0;
   }

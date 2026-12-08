@@ -57,3 +57,35 @@ The excluded-tag list in `src/translate/protect.ts` (`parseTags`, `protectElemen
 ## tlsiddl/marinara-translation-tools 1.10.0 (whole-file copy)
 
 `src/vendor/tt-1.10.0/` holds the repository's files at commit `0ff1338`, byte for byte (`personal-extension/`, `tests/`, `README.md`, `기타 지침/`). Unlike the 0.4.0 slices of 1.8.0, `extension.js` is copied whole, so it also contains the "Game display-only compatibility snapshot from Marinara Engine" (about L647-L1100), which is AGPL-3.0 code from Marinara Engine that 0.4.0 deliberately left out. The permission described above covers the repository's own code; the Marinara Engine part carries its own license (AGPL-3.0). Decision (2026-11-19, repository owner): since 0.5.1 this whole extension is released under AGPL-3.0, so the Marinara Engine part in `extension.js` is distributed under its own license terms and the rest of the extension follows the same license. The translation tool's author keeps their rights, and the author's permission to port it and follow later updates is unchanged.
+
+## 0.6.0 rebuild: stages 1–2
+
+`src/core/presets.json` extracts the 19 preset names, prompt bodies and replacement
+flags from the already vendored Translation Tools 1.10.0 snapshot at commit
+`0ff1338`, `personal-extension/extension.js`. No prompt wording is edited.
+`scripts/extract-rebuild-presets.mjs` performs the extraction offline;
+`tests/fixtures/rebuild/preset-hashes.json` pins the source file and each UTF-8
+prompt body with SHA-256. The existing 1.10.0 permission and notices above apply;
+this extraction does not assert a new upstream license. The extension remains
+AGPL-3.0-only.
+
+The new unit ledger, engine, guide model and host skeleton are new implementations.
+The local ST-Translator translation modules and tests were inspected as design
+references; no files or code fragments from that repository are incorporated.
+The rebuild reuses this repository's pure illustration parser (`src/illustrations.ts`)
+and connection selection (`src/connection.ts`), under the repository's existing
+license and notices. Existing vendor files remain unchanged. The opt-in trial wiring extends the existing adapter.
+
+
+The 0.6.0-v1 fix additionally extracts the reference prompt constants and renderers
+from the same pinned 1.10.0 file into `src/core/references.ts`, without changing
+their strings. `scripts/extract-rebuild-references.mjs` and the reference-hash
+fixture verify this offline. The existing upstream permission and license notices
+above apply to these extracted strings and renderer code as well.
+
+The 0.6.0-v3 response check in `src/core/engine.ts` follows the pinned 1.10.0
+`langScript`, `scriptRatio`, `SEAL_RE`, `stripMarks`, `visibleText`, and
+`suspicious` implementations. The existing notices above also apply to this
+derived check; the vendor snapshot is unchanged.
+
+Pocket 0.6.0 — 호환 대상, 코드 미포함. 읽기 전용 참조 스냅샷의 LICENSE/COPYING 파일 및 package.json 라이선스 선언은 확인되지 않았으며, 선택자 이름만 참조하고 별도 이용 허락이나 라이선스를 주장하지 않습니다.

@@ -1,0 +1,25 @@
+{
+  "version": "1.10.0",
+  "sourceSha256": "e2b1db9b0b4d29523eda7e4f951b9d2e551a265408cf9e0131e18f14c3187234",
+  "prompts": {
+    "builtin-inherit": "98aa6d850d844a8fb1d81dcd92527f0e7df02c4d717511343968af86f8fe754c",
+    "builtin-korean-style-foreign-dialogue": "beacf368fa2af4e9fe6bc27ce5e8e894f6f9d34f29ddb60bfaa2b76239a743af",
+    "builtin-korean-style-foreign-dialogue-generate": "2e1532ab105e0f2c55ef38bf5aa2d049261aa714b610f53ac05c47a319169e41",
+    "builtin-roleplay": "49929ce0c9be504ee48f64e1848ff8e0221f1daa24df4b3879a14c8f60449d06",
+    "builtin-literary-roleplay": "6ec846cdf8f4594216edca3e5b0a08656e7749cddee25922658f3c549a8a45ee",
+    "builtin-literary-roleplay-input": "79aeba3c53ecb88eb50de9d5bfa11ece327901a301265384cb79fc054b0823a9",
+    "builtin-literary-roleplay-input-bilingual-dialogue": "d3dc2ed62e896b47303c98336acd0588b61c116623fb621d5d4ef195261a642b",
+    "builtin-english-korean": "6e906a576cae550a75344190e728d364cb5b929e7da623bd4466a62a744d26ea",
+    "builtin-english-korean-v2": "651927141c418979f9dce089d91ed9eca504188ef2783659abf45bc8ae6ec0a5",
+    "builtin-english-paraphrase-korean": "c016daeeba464b46194070aa695fa2aaf45cf066ff9cb7a71688f6e9ef67dedd",
+    "builtin-english-source-style-korean": "df16f3bb26a2011aead0e9cac48f4db372a0d9eaf2ca996885169c6ef05b7bf5",
+    "builtin-chinese-korean": "bf921ceedf0aade8000ccab01d0a58928e9dad9378efb32a6012f2407a5440f3",
+    "builtin-chinese-korean-v2": "a26026d8dd8e0389118a37547ed68860dbc70ef67f604d7c00299336b5924907",
+    "builtin-chinese-paraphrase-korean": "02bb6437ef20567c9057a3a22ec7536f3fc21e10a7e47859df6ce30bb012d303",
+    "builtin-japanese-korean": "d3b457985394c645fbd1da45e83fcc8844811b6f5c910cc5bf101064d3b83916",
+    "builtin-japanese-korean-v2": "c748b40810d27f60df7ada227b499e3de2cd55a278c87aa0721691558e3e7544",
+    "builtin-bilingual-dialogue-korean": "5b8c68c3fb4db52cef7467ffb6908f9dd855319e08cddf64eaecb536dc9a1916",
+    "builtin-bilingual-dialogue-korean-v2": "7fdbdd077cb6c1bc18803d7973df2e46c9880a8a567a78e78def5d3472cfd0f8",
+    "builtin-korean-style-keep-model-dialogue": "fc5521a6c42548cec8e09ee7847775c464cd801dd825f7430daa5be578a6cca1"
+  }
+}

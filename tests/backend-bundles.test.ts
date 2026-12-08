@@ -14,7 +14,7 @@ test('backend bundle messages persist the library, broadcast it, and reset every
     onFrontendMessage(fn: typeof receive) { receive = fn; },
     connections: { async list() { return []; } },
     userStorage: {
-      async getJson(_path: string, { userId }: { userId: string }) { return disk.get(userId) ?? null; },
+      async getJson(_path: string, { userId }: { userId: string }) { return _path === 'translator.json' ? disk.get(userId) ?? null : null; },
       async setJson(_path: string, value: Store, { userId }: { userId: string }) { disk.set(userId, structuredClone(value)); },
     },
     sendToFrontend(payload: ToFrontend, userId: string) {

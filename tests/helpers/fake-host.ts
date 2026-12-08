@@ -54,6 +54,8 @@ export async function fakeHost(options: HostOptions = {}) {
   const chatId = 'chat';
   let store = normalizeStore(options.store ?? { defaults: { autoTranslate: false }, chats: { [chatId]: { autoTranslate: true } } });
   let ttConfig: Record<string, unknown> | null = options.ttConfig ? structuredClone(options.ttConfig) : null;
+  const settingsFiles = new Map<string, unknown>();
+  const settingsWrites: string[] = [];
   const messages: Message[] = [];
   const chats = new Map<string, Message[]>([[chatId, messages]]);
   const counts = { fullReads: 0, tailReads: 0, writes: 0 };
@@ -65,7 +67,7 @@ export async function fakeHost(options: HostOptions = {}) {
   const calls: Record<string, any>[] = [];
   const rpc = { synced: new Map<string, unknown>(), policies: new Map<string, unknown>(), handlers: new Map<string, (ctx: any) => unknown>(), peers: new Map<string, unknown>(), reads: [] as string[] };
   const chatMetadata: { value: Record<string, unknown>; writes: Array<Record<string, any>> } = { value: structuredClone(options.chatMetadata ?? {}), writes: [] };
-  const handlers = new Map<string, (payload: any, uid: string) => void>();
+  const handlers = new Map<string, Set<(payload: any, uid: string) => void>>();
   let processor!: (ctx: any) => Promise<{ content: string } | undefined>;
   let receive!: (payload: ToBackend, uid: string) => void;
   let complete = async (_input: Record<string, any>) => ({ content: '번역문', finish_reason: 'stop' });
@@ -74,15 +76,15 @@ export async function fakeHost(options: HostOptions = {}) {
     return { ...rest, extra: { ...rest.extra, ...(metadata ? { spindle_metadata: metadata } : {}) } };
   };
   const api: Record<string, any> = {
-    on(event: string, handler: (payload: any, uid: string) => void) { handlers.set(event, handler); },
+    on(event: string, handler: (payload: any, uid: string) => void) { const list = handlers.get(event) ?? new Set(); list.add(handler); handlers.set(event, list); return () => { list.delete(handler); }; },
     onFrontendMessage(handler: typeof receive) { receive = handler; },
     registerMessageContentProcessor(fn: typeof processor) { processor = fn; },
     sendToFrontend(payload: ToFrontend, userId: string) { expect(userId).toBe(uid); sent.push(structuredClone(payload)); },
     log: { warn(text: string) { warnings.push(text); }, error(text: string) { errors.push(text); }, info() {} },
     toast: { info() {}, warning() {}, error(text: string) { errors.push(text); } },
     userStorage: {
-      async getJson(path: string) { return structuredClone(path === 'tt-config.json' ? ttConfig : store); },
-      async setJson(path: string, value: Store) { if (path === 'tt-config.json') ttConfig = structuredClone(value) as never; else store = structuredClone(value); },
+      async getJson(path: string) { return structuredClone(path === 'tt-config.json' ? ttConfig : path === 'translator.json' ? store : settingsFiles.get(path) ?? null); },
+      async setJson(path: string, value: Store) { settingsWrites.push(path); if (path === 'tt-config.json') ttConfig = structuredClone(value) as never; else if (path === 'translator.json') store = structuredClone(value); else settingsFiles.set(path, structuredClone(value)); },
     },
     connections: { async list() { return [{ id: 'connection', is_default: true }]; } },
     generate: { async quiet(input: Record<string, any>) { calls.push(input); return complete(input); } },
@@ -108,7 +110,7 @@ export async function fakeHost(options: HostOptions = {}) {
         if (patch.metadata !== undefined) message.metadata = structuredClone(patch.metadata);
         if (patch.metadata_patch !== undefined && options.caps?.['chat-metadata-patch-v1']) message.metadata = { ...(message.metadata ?? {}), ...structuredClone(patch.metadata_patch) };
         if (patch.ownMetadata !== undefined && options.caps?.['chat-lean-messages-v1']) message.metadata = { ...(message.metadata ?? {}), [METADATA_KEY]: structuredClone(patch.ownMetadata) };
-        handlers.get('MESSAGE_EDITED')?.({ chatId: id, message: wire(message) }, uid);
+        handlers.get('MESSAGE_EDITED')?.forEach(fn => fn({ chatId: id, message: wire(message) }, uid));
       },
     },
     chats: {
@@ -133,12 +135,12 @@ export async function fakeHost(options: HostOptions = {}) {
     },
   };
   return {
-    api, chatId, uid, messages, sent, calls, warnings, errors, counts, readOptions, updates, rpc, chatMetadata, chats,
-    event(name: string, payload: Record<string, unknown>) { handlers.get(name)?.(structuredClone(payload), uid); },
+    api, chatId, uid, settingsFiles, settingsWrites, messages, sent, calls, warnings, errors, counts, readOptions, updates, rpc, chatMetadata, chats,
+    event(name: string, payload: Record<string, unknown>) { handlers.get(name)?.forEach(fn => fn(structuredClone(payload), uid)); },
     async render(message: Message) { return processor({ origin: 'render', chatId, messageId: message.id, content: message.content, userId: uid }); },
     setComplete(fn: typeof complete) { complete = fn; },
     async send(payload: ToBackend) { receive(payload, uid); await settle(); },
-    async emit(payload: Record<string, unknown>) { handlers.get('GENERATION_ENDED')!({ generationId: 'generation', chatId, ...payload }, uid); await settle(); },
+    async emit(payload: Record<string, unknown>) { handlers.get('GENERATION_ENDED')?.forEach(fn => fn({ generationId: 'generation', chatId, ...payload }, uid)); await settle(); },
     store: (): any => store,
     ttConfig: (): any => ttConfig,
     record(message: Message, source = message.content) {

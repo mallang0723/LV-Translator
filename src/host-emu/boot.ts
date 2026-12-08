@@ -9,6 +9,7 @@ import { type EmuHandle, type MarinaraStorage, runOriginal } from './runtime';
 import { SHIM_CSS } from './shim-css';
 
 export interface StartOptions {
+  trial?: import('./dom-bridge').DomBridgeOptions['trial'];
   ctx?: UUIDContext;
   bridge: HostBridge;
   storage: MarinaraStorage;
@@ -25,10 +26,11 @@ export interface StartOptions {
   source?: string;
 }
 
-export function startOriginal(opts: StartOptions): { stop(): void; emu: EmuHandle } {
+export function startOriginal(opts: StartOptions): { stop(): void; refreshMessages(): void; emu: EmuHandle } {
   const removeStyle = opts.addStyle(SHIM_CSS);
   const dom = startDomBridge(document, {
     healEnabled: opts.healOffscreen,
+    trial: opts.trial,
     hasUnusedKeys: (id, used) => {
       const chat = opts.activeChatId();
       const map = chat ? ((opts.cache?.row(chat, id)?.extra as { paraTranslate?: { map?: Record<string, unknown> } } | undefined)?.paraTranslate?.map ?? null) : null;
@@ -41,6 +43,7 @@ export function startOriginal(opts: StartOptions): { stop(): void; emu: EmuHandl
   const emu = runOriginal({ ctx: opts.ctx, source: opts.source ?? ORIGINAL, bridge: opts.bridge, storage: thinkAwareStorage(opts.storage), activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
   return {
     emu,
+    refreshMessages: () => dom.scan(),
     stop() {
       emu.cleanup();
       dom.destroy();

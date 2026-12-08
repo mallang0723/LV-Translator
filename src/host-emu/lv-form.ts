@@ -6,6 +6,7 @@
 // original's status line. The original's code is never edited (scripts/verify-original.mjs); the form is only added to.
 import { hideThinkInField, USER_KEEP_TAGS_MAX } from '../adapter/think-tags';
 import { planRoomVoice, type RoomVoice, type RoomVoicePlan } from '../bundles';
+import type { TrialFields } from '../shared';
 
 export interface LvState {
   ready: boolean;
@@ -13,6 +14,7 @@ export interface LvState {
   chatKey: string;
   hasChat: boolean;
   values: Omit<LvValues, 'asDefault'>;
+  trialFields?: TrialFields;
   connections: Array<[string, string]>;
   connectionNote: { text: string; kind: '' | 'warn' | 'err' };
   linkNote: string;
@@ -20,6 +22,10 @@ export interface LvState {
 }
 
 export interface LvValues {
+  rebuildTrial?: boolean;
+  translateCards?: boolean;
+  rebuildTail?: number;
+  rebuildRepairs?: number;
   connectionId: string;
   modelLanguage: string;
   myLanguage: string;
@@ -111,6 +117,14 @@ function build(cls: Classes, hasChat: boolean): string {
         ${field('한 번에 번역할 최대 글자수 (긴 메시지를 나눌 때)', input('batchChars', 'inputmode="numeric" placeholder="비워 두면 원작 기본값(6000자)"'))}
         <p class="${cls.help}">문단 번역은 문단을 묶어 한 번에 보냅니다. 숫자를 적으면 한 번에 보내는 문단의 글자 합이 그 수를 넘지 않게 나눠 번역합니다(문단 하나가 그보다 길면 그 문단만 따로 보냅니다). 비워 두면 원작이 하던 대로 합니다.</p>
         ${switchRow(cls, 'autoTranslate', 'AI 응답 자동 번역')}
+        ${switchRow(cls, 'rebuildTrial', '새 번역 엔진 사용(시험용)', '기본 꺼짐. 켜면 메시지 단추·설정·입력창 번역·자동 번역과 보충을 새 경로로 처리합니다.')}
+        <p class="${cls.help}">새 엔진 설정은 번역 연결을 포함해 따로 저장됩니다.</p>
+        <div data-lv-trial-fields hidden>
+        ${switchRow(cls, 'translateCards', '다른 확장 카드도 번역', '기본 꺼짐. Pocket 본문·음성 대본을 생성 종료 뒤 카드당 한 번 요청합니다. 이름·시각·고정 UI는 그대로 둡니다.')}
+        <p class="${cls.help}" data-lv-card-diagnostic hidden></p>
+        ${field('시험용 끝 메시지 조회 개수', input('rebuildTail', 'type="number" min="1"'))}
+        ${field('자동 보충 재시도 횟수', input('rebuildRepairs', 'type="number" min="0"'))}
+        </div>
         ${switchRow(cls, 'translateMyMessages', '내 메시지를 보내기 전에 번역', '채팅에는 번역문이 남습니다.')}
         ${switchRow(cls, 'showDraftButton', '입력창 옆에 번역 버튼 표시')}
         ${switchRow(cls, 'healOffscreen', '화면에 나타날 때 빠진 칸 자동 보충 번역 (모델 호출 1회 추가)', '화면 밖에서 번역된 메시지가 화면에 나타났을 때 번역이 빠진 칸이 있으면 한 번 자동으로 이어서 번역합니다. 끄면 빠진 칸은 「이어서 번역」 버튼으로 채웁니다.')}
@@ -273,9 +287,18 @@ export interface LvForm {
   stop(): void;
 }
 
+/** Keep the switch visible; hide and disable trial-only fields without clearing values. */
+export function syncTrialFields(form: HTMLFormElement): void {
+  const enabled = q<HTMLInputElement>(form, 'rebuildTrial').checked;
+  const fields = form.querySelector<HTMLElement>('[data-lv-trial-fields]');
+  if (fields) fields.hidden = !enabled;
+  for (const input of Array.from(form.querySelectorAll<HTMLInputElement>('[name="lv:rebuildTail"], [name="lv:rebuildRepairs"], [name="lv:translateCards"]'))) input.disabled = !enabled;
+}
+
 export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
   hostRef = host;
   const bound = new WeakSet<HTMLFormElement>();
+  const switching = new WeakMap<HTMLFormElement, { enabled: boolean; on: { autoTranslate: boolean; connectionId: string }; off: { autoTranslate: boolean; connectionId: string } }>();
   const dirty = new WeakMap<HTMLFormElement, boolean>();
   const chatOf = new WeakMap<HTMLFormElement, string>();
   const bypass = new WeakSet<HTMLFormElement>();
@@ -289,7 +312,8 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
   }
 
   function fill(form: HTMLFormElement, force: boolean) {
-    const s = host.state();
+    const state = host.state();
+    const s = { ...state, values: { ...state.values, ...state.trialFields } };
     const section = form.querySelector('[data-lv-sections]');
     if (!section || !s.ready) return;
     const chatChanged = chatOf.get(form) !== s.chatKey;
@@ -301,11 +325,15 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
       return;
     }
     fillLists(form, s);
+    q<HTMLInputElement>(form, 'rebuildTail').value = String(s.values.rebuildTail ?? 20);
+    q<HTMLInputElement>(form, 'rebuildRepairs').value = String(s.values.rebuildRepairs ?? 1);
     q<HTMLInputElement>(form, 'modelLanguage').value = s.values.modelLanguage;
     q<HTMLInputElement>(form, 'myLanguage').value = s.values.myLanguage;
     q<HTMLInputElement>(form, 'batchChars').value = s.values.batchChars > 0 ? String(s.values.batchChars) : '';
     q<HTMLTextAreaElement>(form, 'excludeRules').value = s.values.excludeRules;
-    for (const k of ['autoTranslate', 'translateMyMessages', 'showDraftButton', 'healOffscreen', 'excludeThinking', 'protectHtml', 'protectCode'] as const) q<HTMLInputElement>(form, k).checked = s.values[k];
+    switching.set(form, { enabled: s.values.rebuildTrial === true, on: state.trialFields?.rooms?.[s.chatKey] ?? state.trialFields?.rooms?.[''] ?? { autoTranslate: s.values.autoTranslate, connectionId: s.values.connectionId }, off: { autoTranslate: s.values.autoTranslate, connectionId: s.values.connectionId } });
+    for (const k of ['rebuildTrial', 'translateCards', 'autoTranslate', 'translateMyMessages', 'showDraftButton', 'healOffscreen', 'excludeThinking', 'protectHtml', 'protectCode'] as const) q<HTMLInputElement>(form, k).checked = s.values[k] === true;
+    syncTrialFields(form);
     const asDefault = form.querySelector<HTMLInputElement>('[name="lv:asDefault"]');
     if (asDefault) asDefault.checked = false;
     // The original paints its switch rows on every form `change`.
@@ -347,11 +375,18 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
 
   function read(form: HTMLFormElement): LvValues {
     const checked = (n: string) => q<HTMLInputElement>(form, n).checked;
+    const enabled = checked('rebuildTrial'), active = host.state().values;
     return {
       connectionId: q<HTMLSelectElement>(form, 'connectionId').value,
       modelLanguage: q<HTMLInputElement>(form, 'modelLanguage').value,
       myLanguage: q<HTMLInputElement>(form, 'myLanguage').value,
       batchChars: Math.max(0, Number.parseInt(q<HTMLInputElement>(form, 'batchChars').value, 10) || 0),
+      rebuildTrial: enabled,
+      // Disabled fields retain the ON draft, but an OFF save still uses the
+      // active legacy values instead of copying hidden ON settings into it.
+      translateCards: enabled ? checked('translateCards') : active.translateCards,
+      rebuildTail: enabled ? Number(q<HTMLInputElement>(form, 'rebuildTail').value) || 20 : active.rebuildTail,
+      rebuildRepairs: enabled ? Number(q<HTMLInputElement>(form, 'rebuildRepairs').value) || 0 : active.rebuildRepairs,
       autoTranslate: checked('autoTranslate'),
       translateMyMessages: checked('translateMyMessages'),
       showDraftButton: checked('showDraftButton'),
@@ -384,6 +419,18 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
         const t = e.target as HTMLElement | null;
         if (!t?.closest?.('[data-lv-sections]')) return;
         dirty.set(form, true);
+        if ((t as HTMLInputElement).name === 'lv:rebuildTrial') syncTrialFields(form);
+        if ((t as HTMLInputElement).name === 'lv:rebuildTrial') {
+          const state = switching.get(form), enabled = q<HTMLInputElement>(form, 'rebuildTrial').checked;
+          if (state && state.enabled !== enabled) {
+            state[state.enabled ? 'on' : 'off'] = { autoTranslate: q<HTMLInputElement>(form, 'autoTranslate').checked, connectionId: q<HTMLSelectElement>(form, 'connectionId').value };
+            const next = state[enabled ? 'on' : 'off'];
+            q<HTMLInputElement>(form, 'autoTranslate').checked = next.autoTranslate;
+            q<HTMLSelectElement>(form, 'connectionId').value = next.connectionId;
+            state.enabled = enabled;
+          }
+          syncTrialFields(form);
+        }
         if ((t as HTMLInputElement).name === 'lv:bundleId') {
           syncBundle(form);
           previewVoice(form);
@@ -419,11 +466,11 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
           setStatus(form, '설정을 저장하고 있습니다.');
           try {
             values = read(form);
-            plan = planTagMove(values.excludeRules, keepBefore, values.excludeThinking ? KEEP_TAGS_MAX : 500);
+            if (!s.values.rebuildTrial && !values.rebuildTrial) plan = planTagMove(values.excludeRules, keepBefore, values.excludeThinking ? KEEP_TAGS_MAX : 500);
             // 관리자 결정 2026-11-25: the bundle's 대사 지침 goes into the room's own 「대사 지침」 (written by the original's own save, below).
             const vf = voiceFields(form);
             voiceBefore = { prompt: vf.text?.value ?? '', enabled: vf.on?.checked ?? false, voice: values.voice };
-            if (vf.text && vf.on) {
+            if (!s.values.rebuildTrial && !values.rebuildTrial && vf.text && vf.on) {
               voicePlan = planRoomVoice(values.bundleId, s.bundles, { prompt: vf.text.value, enabled: vf.on.checked }, values.voice);
               values = { ...values, voice: voicePlan.voice };
             }

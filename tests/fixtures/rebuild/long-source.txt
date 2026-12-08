@@ -1,0 +1,210 @@
+A long response begins here. Every visible paragraph must be accounted for.
+
+<details class="scene" data-note="a > b"><summary>Scene overview</summary>
+
+<div class="hud"><span>Health is steady.</span><div>Mana is returning.</div></div>
+
+<card>Inventory: a compass and a lantern.</card>
+
+<think>Do not display <status>broken nesting here.
+<status>More unclosed markup.</think>
+
+The visible story after thinking must still be translated.
+
+```html
+<status>Literal code and a blank line
+
+<div>must stay untouched.</div>
+```
+
+~~~text
+Another fenced code block.
+~~~
+
+A macro {{user}} and a literal marker ⟦1⟧ appear here.
+
+<pic prompt="a quiet valley" />
+
+![그림: 풍경](asset://scene(a).png)
+
+[⚠️ 그림 생성 실패(연결 확인) <pic-failed id="sample">]
+
+<keep>Outer protected region.<keep>Nested protected region.</keep>Outer tail.</keep>
+
+BEGIN_EXCLUDE
+Hidden multiline reference.
+
+Another intentionally original paragraph.
+END_EXCLUDE
+
+***
+
+"Good morning." (좋은 아침.)
+
+</details>
+
+<unclosed>
+
+An unclosed excluded tag must not swallow the rest of the story.
+
+Paragraph 001. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 002. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 003. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 004. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 005. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 006. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 007. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 008. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 009. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 010. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 011. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 012. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 013. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 014. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 015. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 016. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 017. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 018. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 019. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 020. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 021. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 022. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 023. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 024. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 025. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 026. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 027. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 028. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 029. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 030. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 031. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 032. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 033. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 034. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 035. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 036. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 037. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 038. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 039. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 040. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 041. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 042. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 043. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 044. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 045. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 046. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 047. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 048. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 049. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 050. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 051. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 052. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 053. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 054. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 055. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 056. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 057. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 058. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 059. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 060. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 061. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 062. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 063. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 064. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 065. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 066. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 067. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 068. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 069. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 070. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 071. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 072. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 073. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 074. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 075. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 076. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 077. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 078. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 079. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+Paragraph 080. The traveler follows the river into the valley, watching the changing sky and remembering the entire journey. No part of this paragraph may silently disappear.
+
+The final paragraph must be translated. 🌙
