@@ -20,7 +20,7 @@ describe('frontend UUID compatibility', () => {
     for (const file of files) {
       const source = readFileSync(new URL(file, dist), 'utf8');
       expect(source).not.toMatch(blocked);
-      expect(source).toContain(version);
+      expect(source).toContain(`// st_translator ${version}\n`);
       expect(source).toContain('marinara.newId()');
     }
   });

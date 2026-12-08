@@ -4,6 +4,7 @@
 // save button: this file hooks the form's `submit` from outside, saves our values first, and then lets the original's own
 // submit handler run unchanged (its button text, its status line, its own save). An error of ours is shown in the
 // original's status line. The original's code is never edited (scripts/verify-original.mjs); the form is only added to.
+import { PARA_NO_EXPAND, PARA_NO_EXPAND_LABEL } from './para-view';
 import { hideThinkInField, USER_KEEP_TAGS_MAX } from '../adapter/think-tags';
 import { planRoomVoice, type RoomVoice, type RoomVoicePlan } from '../bundles';
 import type { TrialFields } from '../shared';
@@ -38,6 +39,8 @@ export interface LvValues {
   healOffscreen: boolean;
   /** Per-user, shared by all chats; applied on save without a reload. */
   excludeThinking: boolean;
+  /** Stored separately; the original normalizes the extra option to tr. */
+  paraNoExpand: boolean;
   protectHtml: boolean;
   protectCode: boolean;
   excludeRules: string;
@@ -292,6 +295,8 @@ export function syncTrialFields(form: HTMLFormElement): void {
   const enabled = q<HTMLInputElement>(form, 'rebuildTrial').checked;
   const fields = form.querySelector<HTMLElement>('[data-lv-trial-fields]');
   if (fields) fields.hidden = !enabled;
+  const viewNote = form.querySelector<HTMLElement>('[data-lv-view-note]');
+  if (viewNote) viewNote.hidden = !enabled;
   for (const input of Array.from(form.querySelectorAll<HTMLInputElement>('[name="lv:rebuildTail"], [name="lv:rebuildRepairs"], [name="lv:translateCards"]'))) input.disabled = !enabled;
 }
 
@@ -392,6 +397,7 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
       showDraftButton: checked('showDraftButton'),
       healOffscreen: checked('healOffscreen'),
       excludeThinking: checked('excludeThinking'),
+      paraNoExpand: (form.elements.namedItem('paraViewMode') as HTMLSelectElement | null)?.value === PARA_NO_EXPAND,
       protectHtml: checked('protectHtml'),
       protectCode: checked('protectCode'),
       excludeRules: q<HTMLTextAreaElement>(form, 'excludeRules').value,
@@ -402,6 +408,21 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
   }
 
   function inject(form: HTMLFormElement) {
+    const view = form.elements.namedItem('paraViewMode') as HTMLSelectElement | null;
+    if (view) {
+      if (!form.querySelector('[data-lv-view-note]')) {
+        const note = document.createElement('div');
+        note.setAttribute('data-lv-view-note', '');
+        note.className = classesFrom(form).help;
+        note.textContent = '새 엔진에서는 문단 클릭 대조가 없어 「번역만 (문단을 누르면 원문)」과 「번역만 (원문 펼치지 않음)」이 같은 동작이며, 선택값은 보존됩니다.';
+        note.hidden = host.state().values.rebuildTrial !== true;
+        view.after(note);
+      }
+      if (!view.querySelector(`option[value="${PARA_NO_EXPAND}"]`)) view.add(new Option(PARA_NO_EXPAND_LABEL, PARA_NO_EXPAND));
+      // populateForm writes tr after saving or changing chats. Restore our visible
+      // choice, but never overwrite a selection the user has not saved yet.
+      if (!dirty.get(form) && host.state().ready && host.state().values.paraNoExpand && view.value === 'tr') view.value = PARA_NO_EXPAND;
+    }
     const keepField = form.elements.namedItem('paraKeepTags') as HTMLInputElement | null;
     if (keepField) hideThinkInField(keepField, () => host.state().values.excludeThinking !== false);
     if (form.querySelector('[data-lv-sections]')) return;
@@ -417,6 +438,7 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
       form.addEventListener('input', (e) => { if ((e.target as HTMLElement | null)?.closest?.('[data-lv-sections]')) dirty.set(form, true); });
       form.addEventListener('change', (e) => {
         const t = e.target as HTMLElement | null;
+        if (t?.matches('[name="paraViewMode"]')) dirty.set(form, true);
         if (!t?.closest?.('[data-lv-sections]')) return;
         dirty.set(form, true);
         if ((t as HTMLInputElement).name === 'lv:rebuildTrial') syncTrialFields(form);
@@ -584,6 +606,11 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
       hostRef = null;
       observer.disconnect();
       for (const el of Array.from(root.querySelectorAll('[data-lv-sections]'))) el.remove();
+      for (const view of Array.from(root.querySelectorAll<HTMLSelectElement>('[name="paraViewMode"]'))) {
+        if (view.value === PARA_NO_EXPAND) view.value = 'tr';
+        view.querySelector(`option[value="${PARA_NO_EXPAND}"]`)?.remove();
+        view.closest('form')?.querySelector('[data-lv-view-note]')?.remove();
+      }
     },
   };
 }

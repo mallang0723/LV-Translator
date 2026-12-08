@@ -202,14 +202,18 @@ export interface Speakers {
   byName: Map<string, string>;
 }
 
-const speakerCache = new Map<string, { at: number; value: Speakers }>();
+// Hosts and users may reuse chat ids; never reuse their speaker data across those boundaries.
+const speakerCaches = new WeakMap<EmuHost['chats'], Map<string, { at: number; value: Speakers }>>();
 
 /**
  * Who can speak in a chat. A Lumiverse group chat keeps its members in chat metadata (`group: true`, `character_ids`); each message
  * carries the speaker's display name (`name`). A message is attributed to the member whose name matches exactly; no other guessing.
  */
 export async function resolveSpeakers(host: Pick<EmuHost, 'chats' | 'characters'>, uid: string | undefined, chatId: string): Promise<Speakers> {
-  const hit = speakerCache.get(chatId);
+  let speakerCache = speakerCaches.get(host.chats);
+  if (!speakerCache) { speakerCache = new Map(); speakerCaches.set(host.chats, speakerCache); }
+  const key = JSON.stringify([uid ?? null, chatId]);
+  const hit = speakerCache.get(key);
   if (hit && Date.now() - hit.at < 10_000) return hit.value;
   const chat = await host.chats.get(chatId, uid);
   const main = chat?.character_id ?? null;
@@ -229,7 +233,7 @@ export async function resolveSpeakers(host: Pick<EmuHost, 'chats' | 'characters'
     }
   }
   const value = { main, members, byName };
-  speakerCache.set(chatId, { at: Date.now(), value });
+  speakerCache.set(key, { at: Date.now(), value });
   if (speakerCache.size > 20) speakerCache.delete(speakerCache.keys().next().value as string);
   return value;
 }

@@ -141,7 +141,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.6.0-v21';
+const SELF_VERSION = '0.6.0-v1';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -549,7 +549,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
     }
     if (msg.op === 'lv.save') {
       // Our own settings, saved by the original form's one save button (src/host-emu/lv-form.ts). Answers only once they are stored.
-      const arg = (msg.args[0] ?? {}) as { chatId?: string | null; settings?: unknown; asDefault?: boolean; connectionId?: string; excludeThinking?: boolean; rebuildTrial?: boolean; translateCards?: boolean; rebuildTail?: number; rebuildRepairs?: number };
+      const arg = (msg.args[0] ?? {}) as { chatId?: string | null; settings?: unknown; asDefault?: boolean; connectionId?: string; excludeThinking?: boolean; paraNoExpand?: boolean; rebuildTrial?: boolean; translateCards?: boolean; rebuildTail?: number; rebuildRepairs?: number };
       const chatId = typeof arg.chatId === 'string' && arg.chatId ? arg.chatId : null;
       const store = await loadStore(uid);
       if (store.rebuildTrial || arg.rebuildTrial === true) {
@@ -567,6 +567,8 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
               if (chatId && v.rules[chatId] !== undefined) v.rules[''] = v.rules[chatId]!;
             }
             v.lv.rebuildTrial = true;
+            // An unchanged OFF form must not overwrite the saved ON choice.
+            if (typeof arg.paraNoExpand === 'boolean' && (store.rebuildTrial || arg.paraNoExpand !== store.paraNoExpand)) v.lv.paraNoExpand = arg.paraNoExpand;
             if (typeof arg.translateCards === 'boolean') v.lv.translateCards = arg.translateCards;
             if (Number.isSafeInteger(arg.rebuildTail) && arg.rebuildTail! > 0) v.lv.rebuildTail = arg.rebuildTail;
             if (Number.isSafeInteger(arg.rebuildRepairs) && arg.rebuildRepairs! >= 0) v.lv.rebuildRepairs = arg.rebuildRepairs;
@@ -591,6 +593,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       if (Number.isSafeInteger(arg.rebuildRepairs) && arg.rebuildRepairs! >= 0) store.rebuildRepairs = arg.rebuildRepairs;
       if (!store.rebuildTrial) { trialRuntime?.runtime.cancelUser(uid); bulkRuntime?.cancelUser(uid); }
       trialRuntime?.port.reset(uid);
+      if (typeof arg.paraNoExpand === 'boolean') store.paraNoExpand = arg.paraNoExpand;
       if (typeof arg.excludeThinking === 'boolean') store.excludeThinking = arg.excludeThinking;
       await saveStore(uid, store);
       reply({ ok: true, data: true });
@@ -604,7 +607,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
         reply({ ok: true, data: value }); return;
       }
       await migrateGlossary(uid);
-      const value = { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking };
+      const value = { ...await readTtConfig(uid, true), lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking };
       configBaselines.set(userKey(uid), structuredClone(value) as ReturnType<typeof legacyProjection>);
       reply({ ok: true, data: value });
       return;
@@ -629,7 +632,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       if (pending?.length && next.config && next.config !== prev.config) voiceRebases.set(userKey(uid), applyRebases(next.config as never, pending));
       await spindle.userStorage.setJson(TT_CONFIG_PATH, next, { indent: 2, userId: uid });
       configCache.set(userKey(uid), { at: Date.now(), value: next as TtConfig });
-      reply({ ok: true, data: { ...next, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      reply({ ok: true, data: { ...next, lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
       // The glossary the memory extension reads is the original's: the chat on screen may just have changed it.
       const open = lastChat.get(userKey(uid));
       if (open) void publishGlossary(uid, open);

@@ -13,3 +13,15 @@ test('3-6 스위치 이름·기본 꺼짐·기존 경로 진입점 보존', asyn
     expect(h.calls).toHaveLength(0); expect(h.updates).toHaveLength(0); expect(h.settingsWrites).toHaveLength(0);
   });
 });
+
+test('설정 파일이 전혀 없으면 새 엔진·카드 스위치 기본 꺼짐', async () => {
+  await withHost({}, async h => {
+    h.api.userStorage.getJson = async () => null;
+    await h.send({ type: 'hello' });
+    const state = h.sent.findLast(m => m.type === 'state');
+    expect(state.store.rebuildTrial).toBe(false);
+    expect(state.store.translateCards).toBe(false);
+    expect(h.settingsWrites).toHaveLength(0);
+    expect(h.calls).toHaveLength(0);
+  });
+});

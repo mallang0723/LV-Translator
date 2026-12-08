@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v21
+// st_translator 0.6.0-v1
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -3290,7 +3290,7 @@ function normalizeStore(value) {
     seen.add(id);
     userPresets.push({ id, name, prompt });
   }
-  return { version: 1, rebuildTrial: raw.rebuildTrial === true, translateCards: raw.translateCards === true, rebuildTail: Number.isSafeInteger(raw.rebuildTail) && raw.rebuildTail > 0 ? raw.rebuildTail : 20, rebuildRepairs: Number.isSafeInteger(raw.rebuildRepairs) && raw.rebuildRepairs >= 0 ? raw.rebuildRepairs : 1, excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes), defaults, chats };
+  return { version: 1, paraNoExpand: bool(raw.paraNoExpand, false), rebuildTrial: raw.rebuildTrial === true, translateCards: raw.translateCards === true, rebuildTail: Number.isSafeInteger(raw.rebuildTail) && raw.rebuildTail > 0 ? raw.rebuildTail : 20, rebuildRepairs: Number.isSafeInteger(raw.rebuildRepairs) && raw.rebuildRepairs >= 0 ? raw.rebuildRepairs : 1, excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes), defaults, chats };
 }
 function settingsFor(store, chatId) {
   return chatId && store.chats[chatId] ? store.chats[chatId] : store.defaults;
@@ -5059,7 +5059,7 @@ function legacyProjection(value) {
     defaults: scope("", value.config.defaults),
     chats: Object.fromEntries([...new Set([...Object.keys(value.config.chats), ...Object.keys(value.guides.rooms).filter(Boolean)])].map((id) => [id, scope(id, engineScope(value, id))])),
     paragraph: { ...value.config.paragraph, keepTags: "", rowConnectionId: "" }
-  }, lvExcludeThinking: false };
+  }, lvParaNoExpand: value.lv.paraNoExpand === true, lvExcludeThinking: false };
 }
 
 class SettingsRepository {
@@ -5974,9 +5974,15 @@ function eventRow(chatId, raw, characterId, kept) {
   const m = eventMsg(raw);
   return messageRow(chatId, m, characterId && typeof characterId === "object" ? speakerOf(m, characterId) : characterId, kept);
 }
-var speakerCache = new Map;
+var speakerCaches = new WeakMap;
 async function resolveSpeakers(host, uid, chatId) {
-  const hit = speakerCache.get(chatId);
+  let speakerCache = speakerCaches.get(host.chats);
+  if (!speakerCache) {
+    speakerCache = new Map;
+    speakerCaches.set(host.chats, speakerCache);
+  }
+  const key = JSON.stringify([uid ?? null, chatId]);
+  const hit = speakerCache.get(key);
   if (hit && Date.now() - hit.at < 1e4)
     return hit.value;
   const chat = await host.chats.get(chatId, uid);
@@ -5996,7 +6002,7 @@ async function resolveSpeakers(host, uid, chatId) {
     }
   }
   const value = { main, members, byName };
-  speakerCache.set(chatId, { at: Date.now(), value });
+  speakerCache.set(key, { at: Date.now(), value });
   if (speakerCache.size > 20)
     speakerCache.delete(speakerCache.keys().next().value);
   return value;
@@ -6468,7 +6474,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v21";
+var SELF_VERSION = "0.6.0-v1";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;
@@ -6937,6 +6943,8 @@ async function emu(uid, msg) {
                 v.rules[""] = v.rules[chatId];
             }
             v.lv.rebuildTrial = true;
+            if (typeof arg.paraNoExpand === "boolean" && (store.rebuildTrial || arg.paraNoExpand !== store.paraNoExpand))
+              v.lv.paraNoExpand = arg.paraNoExpand;
             if (typeof arg.translateCards === "boolean")
               v.lv.translateCards = arg.translateCards;
             if (Number.isSafeInteger(arg.rebuildTail) && arg.rebuildTail > 0)
@@ -6978,6 +6986,8 @@ async function emu(uid, msg) {
         bulkRuntime?.cancelUser(uid);
       }
       trialRuntime?.port.reset(uid);
+      if (typeof arg.paraNoExpand === "boolean")
+        store.paraNoExpand = arg.paraNoExpand;
       if (typeof arg.excludeThinking === "boolean")
         store.excludeThinking = arg.excludeThinking;
       await saveStore(uid, store);
@@ -6993,7 +7003,7 @@ async function emu(uid, msg) {
         return;
       }
       await migrateGlossary(uid);
-      const value = { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking };
+      const value = { ...await readTtConfig(uid, true), lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking };
       configBaselines.set(userKey(uid), structuredClone(value));
       reply({ ok: true, data: value });
       return;
@@ -7026,7 +7036,7 @@ async function emu(uid, msg) {
         voiceRebases.set(userKey(uid), applyRebases(next.config, pending));
       await spindle.userStorage.setJson(TT_CONFIG_PATH, next, { indent: 2, userId: uid });
       configCache.set(userKey(uid), { at: Date.now(), value: next });
-      reply({ ok: true, data: { ...next, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      reply({ ok: true, data: { ...next, lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
       const open = lastChat.get(userKey(uid));
       if (open)
         publishGlossary(uid, open);

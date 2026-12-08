@@ -153,6 +153,8 @@ export interface Store {
   rebuildRepairs?: number;
   /** Per-user setting, shared by all chats; missing values default to on. */
   excludeThinking: boolean;
+  /** Per-user paragraph click suppression; default off. */
+  paraNoExpand: boolean;
   version: 1;
   view: ViewSettings;
   userPresets: UserPreset[];
@@ -293,7 +295,7 @@ export function normalizeStore(value: unknown): Store {
     seen.add(id);
     userPresets.push({ id, name, prompt });
   }
-  return { version: 1, rebuildTrial: raw.rebuildTrial === true, translateCards: raw.translateCards === true, rebuildTail: Number.isSafeInteger(raw.rebuildTail) && raw.rebuildTail! > 0 ? raw.rebuildTail : 20, rebuildRepairs: Number.isSafeInteger(raw.rebuildRepairs) && raw.rebuildRepairs! >= 0 ? raw.rebuildRepairs : 1, excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes) as Note[], defaults, chats };
+  return { version: 1, paraNoExpand: bool(raw.paraNoExpand, false), rebuildTrial: raw.rebuildTrial === true, translateCards: raw.translateCards === true, rebuildTail: Number.isSafeInteger(raw.rebuildTail) && raw.rebuildTail! > 0 ? raw.rebuildTail : 20, rebuildRepairs: Number.isSafeInteger(raw.rebuildRepairs) && raw.rebuildRepairs! >= 0 ? raw.rebuildRepairs : 1, excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes) as Note[], defaults, chats };
 }
 
 export function settingsFor(store: Store, chatId: string | null): ChatSettings {

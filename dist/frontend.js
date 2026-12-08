@@ -1,4 +1,67 @@
-// st_translator 0.6.0-v21
+// st_translator 0.6.0-v1
+
+// src/host-emu/para-view.ts
+var PARA_NO_EXPAND = "lv-tr-no-expand";
+var PARA_NO_EXPAND_LABEL = "번역만 (원문 펼치지 않음)";
+function paragraphViewAdapter(inner, real = document) {
+  let enabled = false;
+  let stopped = false;
+  const wrappers = new Map;
+  const sync = () => {
+    if (!enabled || stopped)
+      return;
+    for (const p of Array.from(real.querySelectorAll(".ptx-view .ptx-u[data-k].is-open"))) {
+      p.classList.remove("is-open");
+      p.setAttribute("aria-expanded", "false");
+    }
+  };
+  const observer = new MutationObserver(sync);
+  observer.observe(real, { childList: true, subtree: true });
+  const seen = (result) => {
+    const r = result;
+    enabled = r?.lvParaNoExpand === true && r.config?.paragraph?.viewMode !== "both";
+    sync();
+    return result;
+  };
+  const doc = new Proxy(real, {
+    get(target, prop) {
+      if (prop === "addEventListener" || prop === "removeEventListener") {
+        return (type, listener, options) => {
+          if (!listener)
+            return;
+          const paragraphHandler = typeof listener === "function" && (type === "click" && listener.name === "onViewClick" || type === "keydown" && listener.name === "onViewKey");
+          if (paragraphHandler) {
+            let wrapped = wrappers.get(listener);
+            if (!wrapped && prop === "addEventListener") {
+              wrapped = function(event) {
+                if (!enabled || stopped)
+                  listener.call(this, event);
+              };
+              wrappers.set(listener, wrapped);
+            }
+            target[prop](type, wrapped ?? listener, options);
+          } else
+            target[prop](type, listener, options);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+    set: (target, prop, value) => Reflect.set(target, prop, value, target)
+  });
+  return {
+    document: doc,
+    storage: {
+      get: async () => seen(await inner.get()),
+      patch: async (p) => seen(await inner.patch(p))
+    },
+    stop() {
+      stopped = true;
+      observer.disconnect();
+      wrappers.clear();
+    }
+  };
+}
 
 // src/adapter/think-tags.ts
 var THINK_TAGS = ["think", "thinking", "reasoning"];
@@ -318,6 +381,9 @@ function syncTrialFields(form) {
   const fields = form.querySelector("[data-lv-trial-fields]");
   if (fields)
     fields.hidden = !enabled;
+  const viewNote = form.querySelector("[data-lv-view-note]");
+  if (viewNote)
+    viewNote.hidden = !enabled;
   for (const input of Array.from(form.querySelectorAll('[name="lv:rebuildTail"], [name="lv:rebuildRepairs"], [name="lv:translateCards"]')))
     input.disabled = !enabled;
 }
@@ -414,6 +480,7 @@ function mountLvForm(root, host) {
       showDraftButton: checked("showDraftButton"),
       healOffscreen: checked("healOffscreen"),
       excludeThinking: checked("excludeThinking"),
+      paraNoExpand: form.elements.namedItem("paraViewMode")?.value === PARA_NO_EXPAND,
       protectHtml: checked("protectHtml"),
       protectCode: checked("protectCode"),
       excludeRules: q(form, "excludeRules").value,
@@ -423,6 +490,21 @@ function mountLvForm(root, host) {
     };
   }
   function inject(form) {
+    const view = form.elements.namedItem("paraViewMode");
+    if (view) {
+      if (!form.querySelector("[data-lv-view-note]")) {
+        const note = document.createElement("div");
+        note.setAttribute("data-lv-view-note", "");
+        note.className = classesFrom(form).help;
+        note.textContent = "새 엔진에서는 문단 클릭 대조가 없어 「번역만 (문단을 누르면 원문)」과 「번역만 (원문 펼치지 않음)」이 같은 동작이며, 선택값은 보존됩니다.";
+        note.hidden = host.state().values.rebuildTrial !== true;
+        view.after(note);
+      }
+      if (!view.querySelector(`option[value="${PARA_NO_EXPAND}"]`))
+        view.add(new Option(PARA_NO_EXPAND_LABEL, PARA_NO_EXPAND));
+      if (!dirty.get(form) && host.state().ready && host.state().values.paraNoExpand && view.value === "tr")
+        view.value = PARA_NO_EXPAND;
+    }
     const keepField = form.elements.namedItem("paraKeepTags");
     if (keepField)
       hideThinkInField(keepField, () => host.state().values.excludeThinking !== false);
@@ -444,6 +526,8 @@ function mountLvForm(root, host) {
       });
       form.addEventListener("change", (e) => {
         const t = e.target;
+        if (t?.matches('[name="paraViewMode"]'))
+          dirty.set(form, true);
         if (!t?.closest?.("[data-lv-sections]"))
           return;
         dirty.set(form, true);
@@ -624,6 +708,12 @@ function mountLvForm(root, host) {
       observer.disconnect();
       for (const el of Array.from(root.querySelectorAll("[data-lv-sections]")))
         el.remove();
+      for (const view of Array.from(root.querySelectorAll('[name="paraViewMode"]'))) {
+        if (view.value === PARA_NO_EXPAND)
+          view.value = "tr";
+        view.querySelector(`option[value="${PARA_NO_EXPAND}"]`)?.remove();
+        view.closest("form")?.querySelector("[data-lv-view-note]")?.remove();
+      }
     }
   };
 }
@@ -12313,7 +12403,7 @@ function shadowStorage(activeChatId) {
 function runOriginal(opts) {
   const log = opts.log ?? console;
   const api = createApiFetch(opts.bridge, window.fetch.bind(window));
-  const doc = shadowDocument();
+  const doc = shadowDocument(opts.document);
   const win = shadowWindow(api, doc);
   const cleanups = [watchOnPrimary()];
   const timers = new Set;
@@ -12510,12 +12600,14 @@ function startOriginal(opts) {
     }
   });
   const removeCache = opts.cache ? installQueryClient(opts.cache) : () => {};
-  const emu = runOriginal({ beforeScan: opts.beforeScan, ctx: opts.ctx, source: opts.source ?? extension_default, bridge: opts.bridge, storage: thinkAwareStorage(opts.storage), activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
+  const paragraphView = paragraphViewAdapter(thinkAwareStorage(opts.storage));
+  const emu = runOriginal({ beforeScan: opts.beforeScan, document: paragraphView.document, ctx: opts.ctx, source: opts.source ?? extension_default, bridge: opts.bridge, storage: paragraphView.storage, activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
   return {
     emu,
     refreshMessages: () => dom.scan(),
     stop() {
       emu.cleanup();
+      paragraphView.stop();
       dom.destroy();
       removeCache();
       removeStyle();
@@ -13416,7 +13508,7 @@ function setup(ctx) {
   }
   function lvState() {
     if (!store) {
-      return { ready: false, chatKey: chatId ?? "", hasChat: !!chatId, values: { connectionId: "", modelLanguage: "", myLanguage: "", batchChars: 0, autoTranslate: false, translateMyMessages: false, showDraftButton: false, healOffscreen: true, excludeThinking: true, protectHtml: false, protectCode: false, excludeRules: "", bundleId: "", voice: { from: "", backupSaved: false, backupPrompt: "", backupEnabled: false } }, connections: [], connectionNote: { text: "", kind: "" }, linkNote: "", bundles: [] };
+      return { ready: false, chatKey: chatId ?? "", hasChat: !!chatId, values: { connectionId: "", modelLanguage: "", myLanguage: "", batchChars: 0, autoTranslate: false, translateMyMessages: false, showDraftButton: false, healOffscreen: true, excludeThinking: true, paraNoExpand: false, protectHtml: false, protectCode: false, excludeRules: "", bundleId: "", voice: { from: "", backupSaved: false, backupPrompt: "", backupEnabled: false } }, connections: [], connectionNote: { text: "", kind: "" }, linkNote: "", bundles: [] };
     }
     const s = current();
     let bundleId = s.bundleId;
@@ -13434,7 +13526,7 @@ function setup(ctx) {
       chatKey: chatId ?? "",
       hasChat: !!chatId,
       trialFields,
-      values: { rebuildTrial: store.rebuildTrial ?? false, translateCards: store.translateCards ?? false, rebuildTail: store.rebuildTail ?? 20, rebuildRepairs: store.rebuildRepairs ?? 1, connectionId, modelLanguage: s.modelLanguage, myLanguage: s.myLanguage, batchChars: s.batchChars, autoTranslate: s.autoTranslate, translateMyMessages: s.translateMyMessages, showDraftButton: s.showDraftButton, healOffscreen: s.healOffscreen, excludeThinking: store.excludeThinking, protectHtml: s.protectHtml, protectCode: s.protectCode, excludeRules: s.excludeRules, bundleId, voice: { from: s.voiceFrom, backupSaved: s.voiceBackupSaved, backupPrompt: s.voiceBackupPrompt, backupEnabled: s.voiceBackupEnabled } },
+      values: { rebuildTrial: store.rebuildTrial ?? false, translateCards: store.translateCards ?? false, rebuildTail: store.rebuildTail ?? 20, rebuildRepairs: store.rebuildRepairs ?? 1, connectionId, modelLanguage: s.modelLanguage, myLanguage: s.myLanguage, batchChars: s.batchChars, autoTranslate: s.autoTranslate, translateMyMessages: s.translateMyMessages, showDraftButton: s.showDraftButton, healOffscreen: s.healOffscreen, excludeThinking: store.excludeThinking, paraNoExpand: store.paraNoExpand, protectHtml: s.protectHtml, protectCode: s.protectCode, excludeRules: s.excludeRules, bundleId, voice: { from: s.voiceFrom, backupSaved: s.voiceBackupSaved, backupPrompt: s.voiceBackupPrompt, backupEnabled: s.voiceBackupEnabled } },
       connections: options,
       connectionNote: note,
       linkNote: link === "none" ? "" : link === "ok" ? "기억 서재와 연동 중: 번역 결과와 이 방의 단어장을 기억 서재에 공개합니다." : "기억 서재와 연동 규격 버전이 달라 연동을 쓰지 않습니다. 두 확장을 모두 최신으로 올려 주세요.",
@@ -13537,9 +13629,11 @@ function setup(ctx) {
         voiceBackupPrompt: v.voice.backupPrompt,
         voiceBackupEnabled: v.voice.backupEnabled
       };
-      await call("lv.save", [{ chatId, settings, asDefault: v.asDefault, connectionId: v.connectionId, excludeThinking: v.excludeThinking, rebuildTrial: v.rebuildTrial, translateCards: v.translateCards, rebuildTail: v.rebuildTail, rebuildRepairs: v.rebuildRepairs }]);
-      if (store)
+      await call("lv.save", [{ chatId, settings, asDefault: v.asDefault, connectionId: v.connectionId, excludeThinking: v.excludeThinking, paraNoExpand: v.paraNoExpand, rebuildTrial: v.rebuildTrial, translateCards: v.translateCards, rebuildTail: v.rebuildTail, rebuildRepairs: v.rebuildRepairs }]);
+      if (store) {
         store.excludeThinking = v.excludeThinking;
+        store.paraNoExpand = v.paraNoExpand;
+      }
     }
   });
   const renderPanel = () => {

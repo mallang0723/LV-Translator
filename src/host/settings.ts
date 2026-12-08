@@ -78,7 +78,7 @@ export function legacyProjection(value: EngineSettings) {
     defaults: scope('', value.config.defaults),
     chats: Object.fromEntries([...new Set([...Object.keys(value.config.chats), ...Object.keys(value.guides.rooms).filter(Boolean)])].map(id => [id, scope(id, engineScope(value, id))])),
     paragraph: { ...value.config.paragraph, keepTags: '', rowConnectionId: '' },
-  }, lvExcludeThinking: false };
+  }, lvParaNoExpand: value.lv.paraNoExpand === true, lvExcludeThinking: false };
 }
 /** All ON writes, including the switch, use one new file. Legacy inputs are read-only seeds. */
 export class SettingsRepository {

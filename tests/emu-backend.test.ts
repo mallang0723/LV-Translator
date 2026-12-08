@@ -117,3 +117,19 @@ test('backend: a message event never becomes the original\'s base; its stale con
     expect(m.content).toBe('Alpha one revised.\n\nBeta two.\n\nGamma three EDITED.');
   });
 });
+
+
+test('speaker cache: identical chat ids stay isolated by host and user', async () => {
+  const { resolveSpeakers } = await import('../src/host-emu/backend-ops');
+  let reads = 0;
+  const host = (name: string) => ({
+    chats: { get: async (_id: string, uid?: string) => { reads++; return { character_id: `${name}-${uid}` }; } },
+    characters: { get: async () => ({ name: 'Speaker' }) },
+  });
+  const first = host('first'), second = host('second');
+  expect((await resolveSpeakers(first as any, 'one', 'same')).main).toBe('first-one');
+  expect((await resolveSpeakers(second as any, 'one', 'same')).main).toBe('second-one');
+  expect((await resolveSpeakers(first as any, 'two', 'same')).main).toBe('first-two');
+  expect((await resolveSpeakers(first as any, 'one', 'same')).main).toBe('first-one');
+  expect(reads).toBe(3);
+});

@@ -69,3 +69,44 @@ test('3-6 OFF→ON 재진입에서 제출한 언어 반영·별도 프리셋·�
     expect(saved.config.presets[0].id).toBe('special');
   });
 });
+
+test('0.5.14 펼침 선택을 새 설정에 승계하고 켬/끔 왕복·옛 파일 불변 유지', async () => {
+  await withHost({ store: { paraNoExpand: true } }, async h => {
+    // Complete the legacy path's one-time settings migration before switching.
+    await rpc(h, 'storage.get', []);
+    h.settingsWrites.length = 0;
+    const legacyTt = structuredClone(h.ttConfig());
+    const legacy = structuredClone(h.store());
+    await rpc(h, 'lv.save', [{ rebuildTrial: true, paraNoExpand: true, settings: legacy.defaults }]);
+    expect((await rpc(h, 'storage.get', [])).data.lvParaNoExpand).toBe(true);
+    await rpc(h, 'lv.save', [{ rebuildTrial: true, paraNoExpand: false, settings: legacy.defaults }]);
+    expect((await rpc(h, 'storage.get', [])).data.lvParaNoExpand).toBe(false);
+    await rpc(h, 'lv.save', [{ rebuildTrial: false, paraNoExpand: false, settings: legacy.defaults }]);
+    expect((await rpc(h, 'storage.get', [])).data.lvParaNoExpand).toBe(true);
+    await rpc(h, 'lv.save', [{ rebuildTrial: true, paraNoExpand: true, settings: legacy.defaults }]);
+    expect((await rpc(h, 'storage.get', [])).data.lvParaNoExpand).toBe(false);
+    expect(h.store()).toEqual(legacy);
+    expect(h.ttConfig()).toEqual(legacyTt);
+    expect(new Set(h.settingsWrites)).toEqual(new Set([SETTINGS_FILE]));
+  });
+});
+
+test('새 엔진의 두 번역만 방식은 같은 표시, 함께 보기는 원문 포함', async () => {
+  const { makeMessage } = await import('../helpers/fake-host');
+  await withHost({ store: { rebuildTrial: true, rebuildRepairs: 0 } }, async h => {
+    const message = makeMessage('m', 'The lamp was burning.'); h.messages.push(message);
+    h.setComplete(async req => ({ content: JSON.stringify(JSON.parse(req.messages[1].content).units.map((u: any) => ({ id: u.id, text: '등불이 타고 있었다.' }))), finish_reason: 'stop' }));
+    await rpc(h, 'rebuild.run', ['chat', 'm']);
+    const shown: string[] = [];
+    for (const locked of [false, true]) {
+      await rpc(h, 'lv.save', [{ rebuildTrial: true, paraNoExpand: locked, settings: h.store().defaults }]);
+      shown.push((await h.render(message))!.content);
+    }
+    expect(shown).toEqual(['등불이 타고 있었다.', '등불이 타고 있었다.']);
+    const cfg = (await rpc(h, 'storage.get', [])).data; cfg.config.paragraph.viewMode = 'both';
+    await rpc(h, 'storage.patch', [cfg]);
+    const together = (await h.render(message))!.content;
+    expect(together).toContain('The lamp was burning.'); expect(together).toContain('등불이 타고 있었다.');
+    expect(h.calls).toHaveLength(1);
+  });
+});
