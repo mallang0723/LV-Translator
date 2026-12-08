@@ -45,7 +45,14 @@ export async function requestContext(api: Pick<SpindleAPI, 'chat' | 'chats' | 'p
   }
   if (base.guides?.freeContextEnabled !== false && Array.isArray(scope.loreEntries) && scope.loreEntries.length) {
     const entries = await Promise.all(scope.loreEntries.map((entry: { id: string }) => api.world_books.entries.get(entry.id, uid).catch(() => null)));
-    result.lore = entries.filter(Boolean).map(entry => entry!.content).filter(Boolean).join('\n\n');
+    result.lore = entries.flatMap(entry => {
+      const content = String(entry?.content || '').trim();
+      if (!content || !entry) return [];
+      // Match the preserved lorebook adapter and the original entryName/loreText.
+      const keys = Array.isArray(entry.key) ? entry.key.filter(Boolean) : [];
+      const name = String(entry.comment || '').trim() || String(keys[0] || '').trim() || '(제목 없음)';
+      return [`### ${name}\n${content}`];
+    }).join('\n\n');
   }
   return result;
 }

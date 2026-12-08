@@ -510,9 +510,13 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
           }
           // Now the original's own save, unchanged: its button text, its status line, its error handling.
           bypass.add(form);
+          // Only a successful ON save can vouch for the new guide store. Its schema
+          // accepts an empty voice; the legacy form must not reject that saved value.
+          if (s.values.rebuildTrial && values.rebuildTrial) form.setAttribute('data-rebuild-guides-saved', '');
           try {
             form.requestSubmit();
           } finally {
+            form.removeAttribute('data-rebuild-guides-saved');
             bypass.delete(form);
           }
           if (!plan.moved.length && !plan.stayed.length && !voiceChanged) return;

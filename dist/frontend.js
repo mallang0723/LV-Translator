@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v20
+// st_translator 0.6.0-v21
 
 // src/adapter/think-tags.ts
 var THINK_TAGS = ["think", "thinking", "reasoning"];
@@ -545,9 +545,12 @@ function mountLvForm(root, host) {
             button.textContent = "저장";
           }
           bypass.add(form);
+          if (s.values.rebuildTrial && values.rebuildTrial)
+            form.setAttribute("data-rebuild-guides-saved", "");
           try {
             form.requestSubmit();
           } finally {
+            form.removeAttribute("data-rebuild-guides-saved");
             bypass.delete(form);
           }
           if (!plan.moved.length && !plan.stayed.length && !voiceChanged)
@@ -3388,15 +3391,18 @@ function mountRebuildForm(root, host) {
   let stopped = false;
   const hidden = new Map;
   const conceal = (node) => {
-    if (node) {
-      if (!hidden.has(node))
-        hidden.set(node, node.hidden);
-      node.hidden = true;
-    }
+    if (!node)
+      return;
+    if (!hidden.has(node))
+      hidden.set(node, { hidden: node.hidden, display: node.style.display });
+    node.hidden = true;
+    node.style.display = "none";
   };
   const restore = () => {
-    for (const [node, was] of hidden)
-      node.hidden = was;
+    for (const [node, was] of hidden) {
+      node.hidden = was.hidden;
+      node.style.display = was.display;
+    }
     hidden.clear();
   };
   const fields = (form) => ({
@@ -11940,6 +11946,10 @@ function nativePrompts(host) {
 // src/host-emu/scan-hooks.ts
 function connectScanHooks(source) {
   const patches = [
+    [
+      "    if (enabled && !voicePrompt.trim()) {",
+      '    if (enabled && !voicePrompt.trim() && !form.hasAttribute("data-rebuild-guides-saved")) {'
+    ],
     [
       "  async function collectMaterial(chatId, withMessages = true) {",
       `  async function collectMaterial(chatId, withMessages = true) {

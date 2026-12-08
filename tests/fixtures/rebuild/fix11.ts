@@ -9,8 +9,8 @@ Object.assign(window, { setupFix11(on: boolean, call: (op: string, args: any[]) 
   let rebuild: ReturnType<typeof mountRebuildForm>;
   const bridge: any = Object.fromEntries(['getChat', 'listMessages', 'getMessage', 'patchExtra', 'generateRaw', 'generateActive', 'connections', 'character', 'persona', 'lorebooks', 'lorebookEntries'].map(op => [op, (...args: any[]) => call(op, args)]));
   const hub = new GenerationHub(); bridge.openGeneration = (chat: string) => hub.open(chat);
-  const original = startOriginal({ bridge, activeChatId: () => 'chat', addStyle: () => () => {},
-    beforeScan: on ? () => call('rebuild.scanAccess', ['chat']) : undefined,
+  const original = startOriginal({ bridge, activeChatId: () => 'chat', addStyle: css => { const style = document.createElement('style'); style.textContent = css; document.head.append(style); return () => style.remove(); },
+    beforeScan: () => on ? call('rebuild.scanAccess', ['chat']) : undefined,
     storage: { get: () => call('storage.get', []), patch: async p => { const v = await call('storage.patch', [p]); rebuild?.changed(); return v; } },
   });
   rebuild = mountRebuildForm(root, { enabled: () => on, room: () => 'chat', call, edit() {}, confirmDelete: async () => false });
@@ -21,5 +21,5 @@ Object.assign(window, { setupFix11(on: boolean, call: (op: string, args: any[]) 
     editBundle() {}, deleteBundle() {},
   });
   const driver = new GenerationDriver(hub, () => original.emu.installedFetch());
-  return { driver, hasStream: () => hub.has('chat'), collect: () => original.emu.collect('chat', () => on), stop() { lv.stop(); rebuild.stop(); original.stop(); } };
+  return { driver, stopRebuild: () => rebuild.stop(), hasStream: () => hub.has('chat'), collect: () => original.emu.collect('chat', () => on), stop() { lv.stop(); rebuild.stop(); original.stop(); } };
 } });

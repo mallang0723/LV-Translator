@@ -1,7 +1,9 @@
-/** Optional adapter hooks around the pinned scanner. OFF still uses its own
+/** Optional adapter hooks around the pinned scanner and guide validation. OFF still uses its own
  * generation hook, selection dialogs, merge rules and timer unchanged. */
 export function connectScanHooks(source: string): string {
   const patches = [
+    ['    if (enabled && !voicePrompt.trim()) {',
+      '    if (enabled && !voicePrompt.trim() && !form.hasAttribute("data-rebuild-guides-saved")) {'],
     ['  async function collectMaterial(chatId, withMessages = true) {',
       '  async function collectMaterial(chatId, withMessages = true) {\n    const access = marinara.beforeScan?.(chatId); if (access) await access;'],
     ['  function autoCollectTick(chatId) {', '  function autoCollectTick(chatId, allowed = null) {'],

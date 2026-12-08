@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v20
+// st_translator 0.6.0-v21
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -4238,26 +4238,26 @@ var init_migration = __esm(() => {
 
 // src/host-emu/scan-access.ts
 async function checkScanAccess(host, chatId, uid) {
-  const read = async (fn) => {
+  const read = async (permission, fn) => {
     try {
       return await fn();
     } catch (error) {
       const e = error;
       if (/permission[_ ]denied/i.test(`${e?.code ?? ""} ${e?.message ?? error}`))
-        throw new Error("\uD655\uC7A5 \uAD8C\uD55C(\uCE90\uB9AD\uD130/\uD398\uB974\uC18C\uB098/\uC6D4\uB4DC\uBD81)\uC774 \uAEBC\uC838 \uC788\uC5B4 \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+        throw new Error(`\uD655\uC7A5 \uAD8C\uD55C: ${permission} \uAD8C\uD55C\uC774 \uAEBC\uC838 \uC788\uC5B4 \uC77D\uC744 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.`);
       return null;
     }
   };
-  const chat = await read(() => host.chats.get(chatId, uid));
+  const chat = await read("\uCC44\uD305", () => host.chats.get(chatId, uid));
   const meta = chat?.metadata ?? {};
   const ids = (meta.group === true || meta.group === 1) && Array.isArray(meta.character_ids) ? meta.character_ids.filter((id) => typeof id === "string") : chat?.character_id ? [chat.character_id] : [];
   for (const id of new Set(ids))
-    await read(() => host.characters.get(id, uid));
+    await read("\uCE90\uB9AD\uD130", () => host.characters.get(id, uid));
   if (typeof meta.persona_id === "string" && meta.persona_id)
-    await read(() => host.personas.get(meta.persona_id, uid));
+    await read("\uD398\uB974\uC18C\uB098", () => host.personas.get(meta.persona_id, uid));
   else if (host.personas.getActive)
-    await read(() => host.personas.getActive(uid));
-  await read(() => host.world_books.list({ limit: 200, userId: uid }));
+    await read("\uD398\uB974\uC18C\uB098", () => host.personas.getActive(uid));
+  await read("\uC6D4\uB4DC\uBD81", () => host.world_books.list({ limit: 200, userId: uid }));
 }
 
 // src/host/bulk.ts
@@ -5211,7 +5211,15 @@ ${legacy}`);
   }
   if (base.guides?.freeContextEnabled !== false && Array.isArray(scope.loreEntries) && scope.loreEntries.length) {
     const entries = await Promise.all(scope.loreEntries.map((entry) => api.world_books.entries.get(entry.id, uid).catch(() => null)));
-    result.lore = entries.filter(Boolean).map((entry) => entry.content).filter(Boolean).join(`
+    result.lore = entries.flatMap((entry) => {
+      const content = String(entry?.content || "").trim();
+      if (!content || !entry)
+        return [];
+      const keys = Array.isArray(entry.key) ? entry.key.filter(Boolean) : [];
+      const name = String(entry.comment || "").trim() || String(keys[0] || "").trim() || "(\uC81C\uBAA9 \uC5C6\uC74C)";
+      return [`### ${name}
+${content}`];
+    }).join(`
 
 `);
   }
@@ -6460,7 +6468,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v20";
+var SELF_VERSION = "0.6.0-v21";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;

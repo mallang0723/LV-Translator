@@ -35,9 +35,15 @@ export interface RebuildFormHost {
 export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
   const states = new WeakMap<HTMLFormElement, { room: string; value?: EngineSettings; dirty: boolean; loading: boolean; request: number; projected?: Record<string, string> }>();
   let stopped = false;
-  const hidden = new Map<HTMLElement, boolean>();
-  const conceal = (node: HTMLElement | null) => { if (node) { if (!hidden.has(node)) hidden.set(node, node.hidden); node.hidden = true; } };
-  const restore = () => { for (const [node, was] of hidden) node.hidden = was; hidden.clear(); };
+  const hidden = new Map<HTMLElement, { hidden: boolean; display: string }>();
+  const conceal = (node: HTMLElement | null) => {
+    if (!node) return;
+    if (!hidden.has(node)) hidden.set(node, { hidden: node.hidden, display: node.style.display });
+    node.hidden = true;
+    // The original's grid/block utilities override the browser's [hidden] rule.
+    node.style.display = 'none';
+  };
+  const restore = () => { for (const [node, was] of hidden) { node.hidden = was.hidden; node.style.display = was.display; } hidden.clear(); };
   const fields = (form: HTMLFormElement): Guides => ({
     glossary: form.querySelector<HTMLTextAreaElement>('[data-rebuild-guide="glossary"]')!.value,
     context: form.querySelector<HTMLTextAreaElement>('[data-rebuild-guide="context"]')!.value,
