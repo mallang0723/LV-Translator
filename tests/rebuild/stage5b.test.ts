@@ -47,8 +47,9 @@ test('5b 새 번역 저장·손수정 공개본 = OFF 계약 공개본, 옛 entr
     const own = (m.metadata as any).st_translator;
     expect(own.pub).toBeDefined(); expect({ ...own.pub, at: fixture.pub.at }).toEqual(fixture.pub);
     expect(own.entries).toEqual(old.entries); expect((m.metadata as any).st_translator_tt).toBeUndefined();
+    const published = JSON.stringify(own.pub);
     await rpc(h, 'rebuild.action', ['chat', 'm', 'clear']);
-    expect((m.metadata as any).st_translator.pub).toBeUndefined();
+    expect(JSON.stringify((m.metadata as any).st_translator.pub)).toBe(published);
   });
 });
 test('5b 짝 없는 옛 대사 승계 실패 문구, 새 미번역과 구분', async () => {
@@ -57,7 +58,7 @@ test('5b 짝 없는 옛 대사 승계 실패 문구, 새 미번역과 구분', a
     h.messages.push({ ...makeMessage('m', source), metadata: { st_translator_tt: { 0: { v: 1, map: { [blockKey('"Hello Soft.')]: '<x1>안녕 <x2>부드럽게</x2>.</x1>' }, edited: {}, at: 1 } } } });
     await h.render(h.messages[0]!); await settle();
     const view = h.sent.filter(m => m.type === 'rebuild_view').at(-1)?.view;
-    expect(view.status).toContain('1개 문단은 옛 번역을 이어받지 못함 · 이어서 번역');
+    expect(view.status).toBe('1개 문단은 옛 번역을 이어받지 못함');
     expect(h.calls).toHaveLength(0); expect((h.messages[0]!.metadata![RECORD_KEY] as any).entries).toHaveLength(1);
   });
 });
@@ -111,9 +112,10 @@ test('5b 공개: peer 부재 시 새 기록만, 스와이프 변경은 현재 �
     const m = makeMessage('m', 'First.'); m.swipes.push('Second.'); h.messages.push(m); h.setComplete(complete);
     await rpc(h, 'rebuild.run', ['chat', 'm']);
     expect(!!(m.metadata as any).st_translator?.pub).toBe(peer);
+    const published = JSON.stringify((m.metadata as any).st_translator?.pub);
     m.swipe_id = 1; m.content = 'Second.';
     h.event('MESSAGE_SWIPED', { chatId: 'chat', message: structuredClone(m) }); await settle();
-    expect((m.metadata as any).st_translator?.pub).toBeUndefined();
+    expect(JSON.stringify((m.metadata as any).st_translator?.pub)).toBe(published);
     await rpc(h, 'rebuild.run', ['chat', 'm'], 'second');
     if (peer) expect((m.metadata as any).st_translator.pub.h).not.toBe(fixture.pub.h);
     m.swipe_id = 0; m.content = 'First.';
@@ -192,5 +194,6 @@ test('5b Pocket 일괄 중지: 앞 카드 저장, 대기 카드·다음 메시�
     expect(Object.values(entry.cards)).toEqual(['옮긴 문장입니다.']); expect(entry.cancelled).toBe(true);
     expect(h.messages[1]!.metadata).toBeUndefined();
     expect(h.sent.findLast(m => m.id === 'cards')?.data.stopped).toBe(true);
+    expect(h.sent.findLast(m => m.id === 'cards')?.data).toMatchObject({ cancelled: 1, failed: 0, partial: 0, done: 0, processed: 1 });
   });
 });

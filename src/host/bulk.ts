@@ -5,7 +5,7 @@ import type { TranslationHost } from './service';
 import type { DisplayMode } from './display';
 
 export interface BulkCards { id: string; source: string; cards: string[][] }
-export interface BulkProgress { total: number; processed: number; done: number; partial: number; failed: number; skipped: number; stopped: boolean }
+export interface BulkProgress { total: number; processed: number; done: number; partial: number; failed: number; skipped: number; cancelled: number; stopped: boolean }
 interface Options {
   service: TranslationHost;
   recent(chat: string, uid?: string): Promise<Message[]>;
@@ -25,7 +25,7 @@ export class BulkTranslation {
     const key = JSON.stringify([uid, chat]);
     if (this.active.has(key)) throw new Error('이미 일괄 번역 중입니다.');
     const abort = new AbortController(); this.active.set(key, abort);
-    const o = this.options, progress: BulkProgress = { total: 0, processed: 0, done: 0, partial: 0, failed: 0, skipped: 0, stopped: false };
+    const o = this.options, progress: BulkProgress = { total: 0, processed: 0, done: 0, partial: 0, failed: 0, skipped: 0, cancelled: 0, stopped: false };
     const allowed = async () => !abort.signal.aborted && await o.allowed(chat, uid);
     try {
       if (!(await allowed())) throw new Error('생성 종료 뒤 새 엔진 설정을 확인해 주세요.');
@@ -52,13 +52,14 @@ export class BulkTranslation {
             if (cardMissing() && await allowed()) view = await o.service.runCards(chat, row.id, row.content, cardTexts, settings, mode,
               async () => await allowed() && await o.cardsEnabled(uid), uid, abort.signal);
             if (abort.signal.aborted && view.source === row.content) view = await o.service.cancel(chat, row.id, settings, mode, uid);
-            if (view.assessment.complete && !cardMissing()) progress.done++;
+            if (abort.signal.aborted) { progress.cancelled++; progress.stopped = true; }
+            else if (view.assessment.complete && !cardMissing()) progress.done++;
             else if (view.assessment.translated || Object.keys(view.cards ?? {}).length) progress.partial++;
             else progress.failed++;
           }
         } catch {
-          if (abort.signal.aborted) { progress.stopped = true; break; }
-          progress.failed++;
+          if (abort.signal.aborted) { progress.cancelled++; progress.stopped = true; }
+          else progress.failed++;
         }
         progress.processed++; o.progress({ ...progress }, uid, chat);
       }

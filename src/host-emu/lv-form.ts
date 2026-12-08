@@ -77,7 +77,7 @@ const FALLBACK = {
 };
 type Classes = typeof FALLBACK;
 
-function classesFrom(form: HTMLElement): Classes {
+export function classesFrom(form: HTMLElement): Classes {
   const pick = (sel: string, fallback: string) => (form.querySelector(sel) as HTMLElement | null)?.getAttribute('class')?.trim() || fallback;
   return {
     label: pick('.tpg-group > div > label', FALLBACK.label),

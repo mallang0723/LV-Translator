@@ -135,7 +135,7 @@ export class TranslationHost {
     const cards = identity ? recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity) && e.record.source === message.content)?.cards : undefined;
     const display = compose(plan, record, mode, settingsSignature(settings), renderContent);
     const missed = legacyMissing(message, settings, display.assessment.pendingIds.filter(id => record?.outcomes[id]?.state !== 'translated'));
-    if (missed && record) display.status = `${missed}개 문단은 옛 번역을 이어받지 못함 · 이어서 번역${display.assessment.missing > missed ? ` · ${display.assessment.missing - missed}개 문단 미번역` : ''}`;
+    if (missed && record) display.status = `${missed}개 문단은 옛 번역을 이어받지 못함${display.assessment.missing > missed ? ` · ${display.assessment.missing - missed}개 문단 미번역` : ''}`;
     const legacyPreserved = !record && this.migrationChecks.get(keyFor(message.chatId, message.id, uid))?.result.kind === 'preserved';
     return { chatId: message.chatId, messageId: message.id, source: message.content, rendered: renderContent !== undefined,
       cancelled: this.cancelled.get(keyFor(message.chatId, message.id, uid)) === JSON.stringify([identity, message.content]) || !!identity && recordsFrom(message).entries.some(e => sameIdentity(e.identity, identity) && e.cancelled),

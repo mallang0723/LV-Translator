@@ -11,10 +11,10 @@ test('5b 같은 일괄 단추: ON 새 경로·진행·중지, OFF vendor 경로'
   try {
     button.click(); await Promise.resolve();
     expect(old).toBe(0); expect(runs).toBe(1);
-    ui.progress('chat', { total: 3, processed: 1, done: 1, partial: 0, failed: 0, skipped: 0, stopped: false });
+    ui.progress('chat', { total: 3, processed: 1, done: 1, partial: 0, failed: 0, skipped: 0, cancelled: 0, stopped: false });
     expect(root.textContent).toContain('1/3');
     root.querySelector('[data-rebuild-bulk-stop]').click(); await Promise.resolve(); expect(stops).toBe(1);
-    finish({ total: 3, processed: 1, done: 1, partial: 0, failed: 0, skipped: 0, stopped: true });
+    finish({ total: 3, processed: 1, done: 1, partial: 0, failed: 0, skipped: 0, cancelled: 0, stopped: true });
     await new Promise(r => setTimeout(r, 0)); expect(root.textContent).toContain('중지');
     enabled = false; button.click(); expect(old).toBe(1); expect(runs).toBe(1);
   } finally { ui.stop(); dom.window.close(); }

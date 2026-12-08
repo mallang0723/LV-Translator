@@ -183,7 +183,7 @@ export interface RuntimeOptions {
 export function renderProcessor(service: TranslationHost, options: RuntimeOptions) {
   return async (ctx: MessageContentProcessorCtxDTO): Promise<MessageContentProcessorResultDTO | void> => {
     // This processor also runs before DB writes. Never persist a translated display as source.
-    if (ctx.origin !== 'render' || !ctx.messageId || ctx.isUser) return;
+    if (ctx.origin !== 'render' || !ctx.messageId) return;
     if (!(await options.enabled(ctx.chatId, ctx.userId))) return;
     await options.prepare?.(ctx.chatId, ctx.userId);
     const settings = await options.settings(ctx.chatId, ctx.userId);

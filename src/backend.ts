@@ -140,7 +140,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.6.0-v17';
+const SELF_VERSION = '0.6.0-v18';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -819,7 +819,6 @@ async function prepareTrial(chatId: string, uid?: string, recover = false) {
   const rows = await trial().port.prepare(chatId, uid), settings = await trialSettings(chatId, uid), mode = await trialMode(chatId, uid);
   for (const row of rows) {
     trial().service.observe(row, uid);
-    if (row.isUser) continue;
     const view = trial().service.snapshot(chatId, row.id, settings, mode, uid);
     if (view) send({ type: 'rebuild_view', view, reason: 'snapshot' }, uid);
   }
@@ -832,7 +831,7 @@ async function prepareTrial(chatId: string, uid?: string, recover = false) {
 
 // Register before the first render/hint, while keeping OFF on its existing path.
 spindle.registerMessageContentProcessor(async ctx => {
-  if (ctx.origin !== 'render' || !ctx.messageId || ctx.isUser || !(await loadStore(ctx.userId)).rebuildTrial) return;
+  if (ctx.origin !== 'render' || !ctx.messageId || !(await loadStore(ctx.userId)).rebuildTrial) return;
   return trial().runtime.process(ctx);
 });
 

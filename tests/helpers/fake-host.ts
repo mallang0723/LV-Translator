@@ -137,7 +137,7 @@ export async function fakeHost(options: HostOptions = {}) {
   return {
     api, chatId, uid, settingsFiles, settingsWrites, messages, sent, calls, warnings, errors, counts, readOptions, updates, rpc, chatMetadata, chats,
     event(name: string, payload: Record<string, unknown>) { handlers.get(name)?.forEach(fn => fn(structuredClone(payload), uid)); },
-    async render(message: Message) { return processor({ origin: 'render', chatId, messageId: message.id, content: message.content, userId: uid }); },
+    async render(message: Message) { return processor({ origin: 'render', chatId, messageId: message.id, content: message.content, isUser: message.is_user === true || message.role === 'user', userId: uid }); },
     setComplete(fn: typeof complete) { complete = fn; },
     async send(payload: ToBackend) { receive(payload, uid); await settle(); },
     async emit(payload: Record<string, unknown>) { handlers.get('GENERATION_ENDED')?.forEach(fn => fn({ generationId: 'generation', chatId, ...payload }, uid)); await settle(); },

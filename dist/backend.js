@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v17
+// st_translator 0.6.0-v18
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -4257,7 +4257,7 @@ class BulkTranslation {
       throw new Error("\uC774\uBBF8 \uC77C\uAD04 \uBC88\uC5ED \uC911\uC785\uB2C8\uB2E4.");
     const abort = new AbortController;
     this.active.set(key, abort);
-    const o = this.options, progress = { total: 0, processed: 0, done: 0, partial: 0, failed: 0, skipped: 0, stopped: false };
+    const o = this.options, progress = { total: 0, processed: 0, done: 0, partial: 0, failed: 0, skipped: 0, cancelled: 0, stopped: false };
     const allowed = async () => !abort.signal.aborted && await o.allowed(chat, uid);
     try {
       if (!await allowed())
@@ -4302,7 +4302,10 @@ class BulkTranslation {
               view = await o.service.runCards(chat, row.id, row.content, cardTexts, settings, mode, async () => await allowed() && await o.cardsEnabled(uid), uid, abort.signal);
             if (abort.signal.aborted && view.source === row.content)
               view = await o.service.cancel(chat, row.id, settings, mode, uid);
-            if (view.assessment.complete && !cardMissing())
+            if (abort.signal.aborted) {
+              progress.cancelled++;
+              progress.stopped = true;
+            } else if (view.assessment.complete && !cardMissing())
               progress.done++;
             else if (view.assessment.translated || Object.keys(view.cards ?? {}).length)
               progress.partial++;
@@ -4311,10 +4314,10 @@ class BulkTranslation {
           }
         } catch {
           if (abort.signal.aborted) {
+            progress.cancelled++;
             progress.stopped = true;
-            break;
-          }
-          progress.failed++;
+          } else
+            progress.failed++;
         }
         progress.processed++;
         o.progress({ ...progress }, uid, chat);
@@ -4370,19 +4373,14 @@ function publicationMetadata(message, language, kept, now) {
   const identity = identify(message);
   const record = identity && recordsFrom(message).entries.find((e) => sameIdentity(e.identity, identity) && e.record.source === message.content)?.record;
   const want = record ? buildPubFromRecord(planSource(message.content, record.rules), record, record.targetLanguage ?? language, kept, now) : null;
+  if (!want)
+    return message.metadata;
   const old = message.metadata.st_translator;
   const own = old && typeof old === "object" && !Array.isArray(old) ? old : {};
   const have = own.pub;
   if (want && have && JSON.stringify({ ...have, at: 0 }) === JSON.stringify({ ...want, at: 0 }))
     return message.metadata;
-  if (!want && !have)
-    return message.metadata;
-  const next = { ...own };
-  if (want) {
-    next.v ??= 1;
-    next.pub = want;
-  } else
-    delete next.pub;
+  const next = { ...own, v: own.v ?? 1, pub: want };
   return { ...message.metadata, st_translator: next };
 }
 
@@ -4666,7 +4664,7 @@ function normalizeMessage(raw, chatId) {
 }
 function renderProcessor(service, options) {
   return async (ctx) => {
-    if (ctx.origin !== "render" || !ctx.messageId || ctx.isUser)
+    if (ctx.origin !== "render" || !ctx.messageId)
       return;
     if (!await options.enabled(ctx.chatId, ctx.userId))
       return;
@@ -5442,7 +5440,7 @@ class TranslationHost {
     const display = compose(plan, record, mode, settingsSignature(settings), renderContent);
     const missed = legacyMissing(message, settings, display.assessment.pendingIds.filter((id) => record?.outcomes[id]?.state !== "translated"));
     if (missed && record)
-      display.status = `${missed}\uAC1C \uBB38\uB2E8\uC740 \uC61B \uBC88\uC5ED\uC744 \uC774\uC5B4\uBC1B\uC9C0 \uBABB\uD568 \xB7 \uC774\uC5B4\uC11C \uBC88\uC5ED${display.assessment.missing > missed ? ` \xB7 ${display.assessment.missing - missed}\uAC1C \uBB38\uB2E8 \uBBF8\uBC88\uC5ED` : ""}`;
+      display.status = `${missed}\uAC1C \uBB38\uB2E8\uC740 \uC61B \uBC88\uC5ED\uC744 \uC774\uC5B4\uBC1B\uC9C0 \uBABB\uD568${display.assessment.missing > missed ? ` \xB7 ${display.assessment.missing - missed}\uAC1C \uBB38\uB2E8 \uBBF8\uBC88\uC5ED` : ""}`;
     const legacyPreserved = !record && this.migrationChecks.get(keyFor(message.chatId, message.id, uid))?.result.kind === "preserved";
     return {
       chatId: message.chatId,
@@ -6383,7 +6381,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v17";
+var SELF_VERSION = "0.6.0-v18";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;
@@ -7154,8 +7152,6 @@ async function prepareTrial(chatId, uid, recover = false) {
   const rows = await trial().port.prepare(chatId, uid), settings = await trialSettings(chatId, uid), mode = await trialMode(chatId, uid);
   for (const row of rows) {
     trial().service.observe(row, uid);
-    if (row.isUser)
-      continue;
     const view = trial().service.snapshot(chatId, row.id, settings, mode, uid);
     if (view)
       send({ type: "rebuild_view", view, reason: "snapshot" }, uid);
@@ -7168,7 +7164,7 @@ async function prepareTrial(chatId, uid, recover = false) {
   }
 }
 spindle.registerMessageContentProcessor(async (ctx) => {
-  if (ctx.origin !== "render" || !ctx.messageId || ctx.isUser || !(await loadStore(ctx.userId)).rebuildTrial)
+  if (ctx.origin !== "render" || !ctx.messageId || !(await loadStore(ctx.userId)).rebuildTrial)
     return;
   return trial().runtime.process(ctx);
 });

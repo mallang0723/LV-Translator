@@ -1,4 +1,629 @@
-// st_translator 0.6.0-v17
+// st_translator 0.6.0-v18
+
+// src/adapter/think-tags.ts
+var THINK_TAGS = ["think", "thinking", "reasoning"];
+var LIMIT = 500;
+var USER_KEEP_TAGS_MAX = LIMIT - THINK_TAGS.join(" ").length - 1;
+function withThinkTags(raw, enabled = true) {
+  if (!enabled)
+    return String(raw ?? "");
+  return [...THINK_TAGS, String(raw ?? "").trim()].filter(Boolean).join(" ");
+}
+function thinkAwareStorage(inner) {
+  let saved = "";
+  let enabled = true;
+  let supplied = "";
+  const unprefix = (text) => {
+    const clipped = supplied.slice(0, LIMIT);
+    if (text === clipped)
+      return saved;
+    const visible = clipped.slice(THINK_TAGS.join(" ").length + 1);
+    if (saved.length > USER_KEEP_TAGS_MAX && text === visible)
+      return saved;
+    return text;
+  };
+  const seen = (r) => {
+    enabled = r?.lvExcludeThinking !== false;
+    const c = r?.config && typeof r.config === "object" ? r.config : {};
+    const raw = c.paragraph?.keepTags;
+    saved = typeof raw === "string" ? raw : "";
+    if (!enabled)
+      return r;
+    supplied = withThinkTags(saved);
+    return { ...r ?? {}, config: { ...c, paragraph: { ...c.paragraph ?? {}, keepTags: supplied } } };
+  };
+  return {
+    ...inner,
+    get: async () => seen(await inner.get()),
+    patch: async (p) => {
+      const c = p.config;
+      const out = enabled && c && typeof c === "object" && c.paragraph && typeof c.paragraph === "object" && typeof c.paragraph.keepTags === "string" ? { ...p, config: { ...c, paragraph: { ...c.paragraph, keepTags: unprefix(c.paragraph.keepTags) } } } : p;
+      return seen(await inner.patch(out));
+    }
+  };
+}
+function hideThinkInField(field, enabled = () => true) {
+  const visible = (v) => enabled() && (v === THINK_TAGS.join(" ") || v.startsWith(THINK_TAGS.join(" ") + " ")) ? v.slice(THINK_TAGS.join(" ").length).replace(/^ /, "") : v;
+  if (field.hasAttribute("data-lv-think-hidden"))
+    return;
+  field.setAttribute("data-lv-think-hidden", "");
+  const own = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  if (!own?.get || !own.set)
+    return;
+  const { get, set } = own;
+  Object.defineProperty(field, "value", {
+    configurable: true,
+    get() {
+      return get.call(this);
+    },
+    set(v) {
+      set.call(this, visible(v));
+    }
+  });
+  set.call(field, visible(get.call(field)));
+}
+
+// src/uuid.ts
+function newId(ctx) {
+  if (typeof ctx?.uuid?.v4 === "function")
+    return ctx.uuid.v4();
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = bytes[6] & 15 | 64;
+  bytes[8] = bytes[8] & 63 | 128;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// src/translate/glossary.ts
+function parseGlossary(raw) {
+  const pairs = [];
+  for (const line of raw.split(/\r?\n/u)) {
+    const separator = line.indexOf("=");
+    if (separator < 1)
+      continue;
+    const left = line.slice(0, separator).trim();
+    const right = line.slice(separator + 1).trim();
+    if (left && right)
+      pairs.push({ left, right });
+  }
+  return pairs;
+}
+
+// src/bundles.ts
+var BUNDLE_EDIT_NOTE = "저장하면 이 묶음을 사용하는 모든 방의 다음 번역부터 반영됩니다. 단 대사 지침은 방의 「대사 지침」에 적히므로, 이미 열려 있는 화면에서는 페이지를 새로고침한 뒤의 응답 번역부터 반영됩니다.";
+function outgoingBundleBlocks(bundle) {
+  const pairs = parseGlossary(bundle.glossary);
+  return [
+    pairs.length ? `## Glossary (apply in both directions)
+${pairs.map((p) => `${p.left} = ${p.right}`).join(`
+`)}` : "",
+    bundle.freeContext.trim() ? `## Additional guidance
+${bundle.freeContext.trim()}` : ""
+  ].filter(Boolean);
+}
+function planRoomVoice(bundleId, bundles, room, voice) {
+  const known = bundles.find((b) => b.id === bundleId);
+  const target = known ? bundleId : "";
+  if (target === voice.from)
+    return { ...room, voice, restored: false, applied: false, replaced: false };
+  let { prompt, enabled } = room;
+  let restored = false;
+  if (voice.from && voice.backupSaved) {
+    prompt = voice.backupPrompt;
+    enabled = voice.backupEnabled;
+    restored = true;
+  }
+  let next = { from: target, backupSaved: false, backupPrompt: "", backupEnabled: false };
+  let applied = false;
+  let replaced = false;
+  if (known && known.incomingVoicePrompt.trim()) {
+    next = { from: target, backupSaved: true, backupPrompt: prompt, backupEnabled: enabled };
+    replaced = prompt.trim() !== "";
+    prompt = known.incomingVoicePrompt;
+    enabled = true;
+    applied = true;
+  }
+  return { prompt, enabled, voice: next, restored, applied, replaced };
+}
+
+// src/host-emu/lv-form.ts
+var FALLBACK = {
+  label: "text-[0.6875rem] font-medium text-[var(--muted-foreground)]",
+  select: "mt-0.5 w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40",
+  input: "mari-chrome-field mt-0.5 w-full !rounded-md px-3 py-2 text-xs",
+  textarea: "mt-0.5 w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs leading-relaxed outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40",
+  help: "text-[0.625rem] leading-relaxed text-[var(--marinara-chat-chrome-panel-muted)]",
+  title: "text-xs font-semibold text-[var(--foreground)]",
+  button: "flex shrink-0 items-center gap-1 rounded-md bg-[var(--secondary)] px-2 py-0.5 text-[0.625rem] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
+  row: "flex scroll-mt-3 items-center gap-3 p-2 transition-colors justify-between rounded-lg px-3 py-2.5 text-left bg-[var(--secondary)] hover:bg-[var(--accent)]"
+};
+function classesFrom(form) {
+  const pick = (sel, fallback) => form.querySelector(sel)?.getAttribute("class")?.trim() || fallback;
+  return {
+    label: pick(".tpg-group > div > label", FALLBACK.label),
+    select: pick('select[name="outgoingPresetId"]', FALLBACK.select),
+    input: pick('input[name="paraKeepTags"]', FALLBACK.input),
+    textarea: pick('textarea[name="freeContext"]', FALLBACK.textarea),
+    help: pick(".tpg-group > div > p, .tpg-group p", FALLBACK.help),
+    title: pick(".tpg-group > h5", FALLBACK.title),
+    button: pick("[data-tpg-add]", FALLBACK.button),
+    row: FALLBACK.row
+  };
+}
+var esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+var seq = 0;
+function switchRow(cls, name, title, description = "") {
+  const id = `lv-switch-${++seq}`;
+  return `<div class="${cls.row}" data-tpg-switch data-lv-switch="${name}">
+      <span class="min-w-0 text-[0.6875rem] font-medium"><span class="inline-flex min-w-0 items-center gap-1.5"><label for="${id}" class="min-w-0 cursor-pointer">${esc(title)}</label></span>${description ? `<label for="${id}" class="mt-0.5 block text-[0.625rem] leading-relaxed text-[var(--marinara-chat-chrome-panel-muted)] cursor-pointer">${esc(description)}</label>` : ""}</span>
+      <span class="inline-flex shrink-0 items-center gap-1.5"><label for="${id}" class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer"><input id="${id}" type="checkbox" name="lv:${name}" class="peer sr-only"><span aria-hidden="true" data-settings-switch-track="true" class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors bg-[var(--border)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--ring)]"><span data-settings-switch-thumb="true" class="pointer-events-none block h-4 w-4 shrink-0 rounded-full bg-[var(--background)] shadow-sm ring-1 ring-[var(--border)] transition-transform"></span></span></label></span>
+    </div>`;
+}
+function build(cls, hasChat) {
+  const field = (label, control) => `<div><label class="${cls.label}">${esc(label)}</label>${control}</div>`;
+  const input = (name, extra = "") => `<input name="lv:${name}" class="${cls.input}" autocomplete="off" spellcheck="false" ${extra}>`;
+  return `
+      <section class="tpg-group" data-lv-section="basic">
+        <h5 class="${cls.title}">번역 연결·언어</h5>
+        ${field("번역에 쓸 AI 연결", `<select name="lv:connectionId" class="${cls.select}" aria-label="번역에 쓸 AI 연결"></select>`)}
+        <p class="${cls.help}" data-lv-connection-note></p>
+        <p class="${cls.help}" data-lv-link-note hidden></p>
+        ${field("모델 언어 (내 메시지를 이 언어로)", input("modelLanguage"))}
+        ${field("내 언어 (응답을 이 언어로)", input("myLanguage"))}
+        ${field("한 번에 번역할 최대 글자수 (긴 메시지를 나눌 때)", input("batchChars", 'inputmode="numeric" placeholder="비워 두면 원작 기본값(6000자)"'))}
+        <p class="${cls.help}">문단 번역은 문단을 묶어 한 번에 보냅니다. 숫자를 적으면 한 번에 보내는 문단의 글자 합이 그 수를 넘지 않게 나눠 번역합니다(문단 하나가 그보다 길면 그 문단만 따로 보냅니다). 비워 두면 원작이 하던 대로 합니다.</p>
+        ${switchRow(cls, "autoTranslate", "AI 응답 자동 번역")}
+        ${switchRow(cls, "rebuildTrial", "새 번역 엔진 사용(시험용)", "기본 꺼짐. 켜면 메시지 단추·설정·입력창 번역·자동 번역과 보충을 새 경로로 처리합니다.")}
+        <p class="${cls.help}">새 엔진 설정은 번역 연결을 포함해 따로 저장됩니다.</p>
+        <div data-lv-trial-fields hidden>
+        ${switchRow(cls, "translateCards", "다른 확장 카드도 번역", "기본 꺼짐. Pocket 본문·음성 대본을 생성 종료 뒤 카드당 한 번 요청합니다. 이름·시각·고정 UI는 그대로 둡니다.")}
+        <p class="${cls.help}" data-lv-card-diagnostic hidden></p>
+        ${field("시험용 끝 메시지 조회 개수", input("rebuildTail", 'type="number" min="1"'))}
+        ${field("자동 보충 재시도 횟수", input("rebuildRepairs", 'type="number" min="0"'))}
+        </div>
+        ${switchRow(cls, "translateMyMessages", "내 메시지를 보내기 전에 번역", "채팅에는 번역문이 남습니다.")}
+        ${switchRow(cls, "showDraftButton", "입력창 옆에 번역 버튼 표시")}
+        ${switchRow(cls, "healOffscreen", "화면에 나타날 때 빠진 칸 자동 보충 번역 (모델 호출 1회 추가)", "화면 밖에서 번역된 메시지가 화면에 나타났을 때 번역이 빠진 칸이 있으면 한 번 자동으로 이어서 번역합니다. 끄면 빠진 칸은 「이어서 번역」 버튼으로 채웁니다.")}
+      </section>
+      <section class="tpg-group" data-lv-section="exclude">
+        <h5 class="${cls.title}">번역하지 않을 부분</h5>
+        ${switchRow(cls, "excludeThinking", "생각 블록 번역 제외", "기본 켜짐. think·thinking·reasoning 블록을 번역 요청에서 빼고 원문으로 둡니다. Lumiverse의 생각 자동 분리(Auto-parse)가 켜져 있으면 화면에 보이는 메시지는 대개 이미 걷혀 있어 차이가 없습니다. 자동 분리를 끈 경우, 구분자와 다른 생각 태그, 화면 밖 번역, 가져오거나 고친 메시지에 적용됩니다. 끄면 원작처럼 별도로 제외하지 않습니다.")}
+        ${switchRow(cls, "protectHtml", "HTML 태그·속성, <style>, <script> 는 그대로 두고 글자만 번역")}
+        ${switchRow(cls, "protectCode", "코드 블록(```) 은 번역하지 않음")}
+        <p class="${cls.help}">태그 이름으로 빼는 것은 위 「문단 번역」의 「번역에서 제외할 태그」에 적으세요(원작 기능: 번역 요청에 보내지 않고 번역 화면에 원문 그대로 둡니다). 아래 제외 규칙은 글자 규칙만 받습니다. &lt;태그&gt; 줄을 적고 저장하면 그 태그는 「번역에서 제외할 태그」로 옮겨집니다. 생각 블록 번역 제외를 켜면 think·thinking·reasoning을 목록에 적지 않아도 됩니다. 끈 경우에도 목록에 직접 적은 태그는 원작처럼 제외됩니다.</p>
+        ${field("제외 규칙 (한 줄에 하나)", `<textarea name="lv:excludeRules" class="${cls.textarea}" rows="3" spellcheck="false" placeholder="/HP: \\d+\\/\\d+/
+[상태창] ... [/상태창]"></textarea>`)}
+        <p class="${cls.help}" data-lv-tag-moved hidden></p>
+        <p class="${cls.help}">/정규식/ 은 일치하는 부분, 시작 ... 끝 은 그 사이 전체를 번역에 보내지 않고 번역 화면에 원문 그대로 둡니다(여러 문단에 걸쳐도 됩니다). {{매크로}} 는 항상 그대로 둡니다.</p>
+      </section>
+      <section class="tpg-group" data-lv-section="bundle">
+        <h5 class="${cls.title}">번역 지침 묶음</h5>
+        ${field("이 방의 묶음", `<select name="lv:bundleId" class="${cls.select}" aria-label="이 방의 묶음"></select>`)}
+        <div class="tpg-inline-actions">
+          <button type="button" class="${cls.button}" data-lv-bundle-new>새 묶음 만들기</button>
+          <button type="button" class="${cls.button}" data-lv-bundle-edit>묶음 편집</button>
+          <button type="button" class="${cls.button}" data-lv-bundle-delete>삭제</button>
+        </div>
+        <p class="${cls.help}">묶음의 단어집·추가 지침은 내 메시지 번역에 더해집니다(응답 번역의 단어장·기타 지침은 위의 원작 설정에서 합니다). 묶음의 대사 지침은 묶음을 고르고 저장할 때 이 방의 위 「대사 지침」에 적혀 켜지고(응답 번역에 쓰입니다), 그동안 방에 있던 대사 지침은 묶음을 바꾸거나 「없음」으로 하면 되돌아옵니다. 「새 묶음 만들기」는 위 원작 설정에 지금 적힌 내용(저장 전이어도)을 가져옵니다. 선택은 아래 저장 버튼으로 적용합니다.</p>
+        <p class="${cls.help}" data-lv-voice-note hidden></p>
+        <details data-lv-bundle-preview hidden><summary class="${cls.help}"></summary>
+          <label class="${cls.label}">단어집</label><textarea readonly class="${cls.textarea}" rows="2" data-lv-preview="glossary" placeholder="내용 없음"></textarea>
+          <label class="${cls.label}">추가 지침</label><textarea readonly class="${cls.textarea}" rows="2" data-lv-preview="freeContext" placeholder="내용 없음"></textarea>
+          <label class="${cls.label}">대사 지침</label><textarea readonly class="${cls.textarea}" rows="2" data-lv-preview="incomingVoicePrompt" placeholder="내용 없음"></textarea>
+        </details>
+        ${hasChat ? switchRow(cls, "asDefault", "새 채팅의 기본값으로도 저장", "위 설정을 앞으로 만드는 채팅의 기본값으로도 저장합니다.") : ""}
+      </section>`;
+}
+var TAG_LINE = /^\s*<\s*([A-Za-z][\w:.-]*)\s*\/?>\s*$/;
+function mergeKeepTags(have, names) {
+  const known = new Set(have.split(/[\s,;]+/).map((t) => t.replace(/^<|>$/g, "").toLowerCase()).filter(Boolean));
+  const add = names.filter((n) => !known.has(n));
+  return add.length ? [have.trim(), ...add].filter(Boolean).join(" ") : have;
+}
+var MOVED_NOTICE = "태그는 위 「번역에서 제외할 태그」로 옮겼습니다.";
+var KEEP_TAGS_MAX = USER_KEEP_TAGS_MAX;
+function planTagMove(rules, keepText, max = KEEP_TAGS_MAX) {
+  const lines = rules.split(/\r?\n/);
+  let keep = keepText;
+  const moved = [];
+  const stayed = [];
+  const out = [];
+  for (const line of lines) {
+    const m = TAG_LINE.exec(line);
+    if (!m) {
+      out.push(line);
+      continue;
+    }
+    const name = m[1].toLowerCase();
+    if (moved.includes(name))
+      continue;
+    const next = mergeKeepTags(keep, [name]);
+    if (next.length > max && next !== keep) {
+      if (!stayed.includes(name))
+        stayed.push(name);
+      out.push(line);
+      continue;
+    }
+    keep = next;
+    moved.push(name);
+  }
+  return { rest: moved.length ? out.join(`
+`).replace(/^\s*\n+|\n+\s*$/g, "") : rules, keep, moved, stayed };
+}
+var stayedNotice = (names, max = KEEP_TAGS_MAX) => `${names.map((t) => `<${t}>`).join(" ")}: 「번역에서 제외할 태그」가 길이 한도(${max}자)를 넘어 옮기지 못했습니다. 제외 규칙에 그대로 두었고 그대로 동작합니다.`;
+function savedResult(form) {
+  const status = form.querySelector("[data-tpg-status]");
+  return new Promise((resolve) => {
+    if (!status)
+      return resolve("timeout");
+    let o = null;
+    const finish = (r) => {
+      o?.disconnect();
+      resolve(r);
+    };
+    const check = () => {
+      if (status.dataset.kind === "success")
+        finish("success");
+      else if (status.dataset.kind === "error")
+        finish("error");
+    };
+    o = new MutationObserver(check);
+    o.observe(status, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["data-kind"] });
+    setTimeout(() => finish("timeout"), 8000);
+    check();
+  });
+}
+function appendStatus(form, text) {
+  const status = form.querySelector("[data-tpg-status]");
+  if (status && !status.textContent?.includes(text))
+    status.textContent = `${status.textContent ?? ""} ${text}`.trim();
+}
+function formGuides(form) {
+  const text = (name) => form.elements.namedItem(name)?.value ?? "";
+  return { glossary: text("glossary"), freeContext: text("freeContext"), incomingVoicePrompt: text("incomingVoicePrompt") };
+}
+var voiceFields = (form) => ({
+  text: form.elements.namedItem("incomingVoicePrompt"),
+  on: form.elements.namedItem("incomingVoiceEnabled")
+});
+function describeVoice(plan, bundleName, saved) {
+  const parts = [];
+  if (plan.restored)
+    parts.push(saved ? "이 방의 「대사 지침」을 묶음 적용 전 값으로 되돌렸습니다." : "저장하면 이 방의 「대사 지침」이 묶음 적용 전 값으로 되돌아옵니다.");
+  if (plan.applied) {
+    parts.push(saved ? `묶음 「${bundleName}」의 대사 지침을 이 방의 「대사 지침」에 적고 켰습니다(응답 번역에 쓰입니다).` : `저장하면 묶음 「${bundleName}」의 대사 지침이 이 방의 「대사 지침」에 적히고 켜집니다(응답 번역에 쓰입니다).`);
+    if (plan.replaced)
+      parts.push("이 방에 있던 대사 지침은 묶음을 바꾸거나 「없음」으로 하면 되돌아옵니다.");
+  }
+  return parts.join(" ");
+}
+function previewVoice(form) {
+  const note = form.querySelector("[data-lv-voice-note]");
+  if (!note)
+    return;
+  const f = voiceFields(form);
+  const st = hostRef?.state();
+  if (!f.text || !f.on || !st?.ready)
+    return;
+  const id = form.querySelector('[name="lv:bundleId"]').value;
+  const plan = planRoomVoice(id, st.bundles, { prompt: f.text.value, enabled: f.on.checked }, st.values.voice);
+  const text = describeVoice(plan, st.bundles.find((b) => b.id === id)?.name ?? "", false);
+  note.textContent = text;
+  note.hidden = !text;
+}
+var hostRef = null;
+var q = (form, name) => form.querySelector(`[name="lv:${name}"]`);
+function syncTrialFields(form) {
+  const enabled = q(form, "rebuildTrial").checked;
+  const fields = form.querySelector("[data-lv-trial-fields]");
+  if (fields)
+    fields.hidden = !enabled;
+  for (const input of Array.from(form.querySelectorAll('[name="lv:rebuildTail"], [name="lv:rebuildRepairs"], [name="lv:translateCards"]')))
+    input.disabled = !enabled;
+}
+function mountLvForm(root, host) {
+  hostRef = host;
+  const bound = new WeakSet;
+  const switching = new WeakMap;
+  const dirty = new WeakMap;
+  const chatOf = new WeakMap;
+  const bypass = new WeakSet;
+  let stopped = false;
+  function setStatus(form, message, kind = "info") {
+    const status = form.querySelector("[data-tpg-status]");
+    if (!status)
+      return;
+    status.textContent = message;
+    status.dataset.kind = kind;
+  }
+  function fill(form, force) {
+    const state = host.state();
+    const s = { ...state, values: { ...state.values, ...state.trialFields } };
+    const section = form.querySelector("[data-lv-sections]");
+    if (!section || !s.ready)
+      return;
+    const chatChanged = chatOf.get(form) !== s.chatKey;
+    chatOf.set(form, s.chatKey);
+    if (chatChanged || force)
+      dirty.set(form, false);
+    if (dirty.get(form)) {
+      fillLists(form, s);
+      return;
+    }
+    fillLists(form, s);
+    q(form, "rebuildTail").value = String(s.values.rebuildTail ?? 20);
+    q(form, "rebuildRepairs").value = String(s.values.rebuildRepairs ?? 1);
+    q(form, "modelLanguage").value = s.values.modelLanguage;
+    q(form, "myLanguage").value = s.values.myLanguage;
+    q(form, "batchChars").value = s.values.batchChars > 0 ? String(s.values.batchChars) : "";
+    q(form, "excludeRules").value = s.values.excludeRules;
+    switching.set(form, { enabled: s.values.rebuildTrial === true, on: state.trialFields?.rooms?.[s.chatKey] ?? state.trialFields?.rooms?.[""] ?? { autoTranslate: s.values.autoTranslate, connectionId: s.values.connectionId }, off: { autoTranslate: s.values.autoTranslate, connectionId: s.values.connectionId } });
+    for (const k of ["rebuildTrial", "translateCards", "autoTranslate", "translateMyMessages", "showDraftButton", "healOffscreen", "excludeThinking", "protectHtml", "protectCode"])
+      q(form, k).checked = s.values[k] === true;
+    syncTrialFields(form);
+    const asDefault = form.querySelector('[name="lv:asDefault"]');
+    if (asDefault)
+      asDefault.checked = false;
+    form.dispatchEvent(new Event("change"));
+  }
+  function fillLists(form, s) {
+    const conn = q(form, "connectionId");
+    const wantConn = dirty.get(form) ? conn.value : s.values.connectionId;
+    conn.replaceChildren(...s.connections.map(([v, l]) => new Option(l, v)));
+    conn.value = wantConn;
+    const note = form.querySelector("[data-lv-connection-note]");
+    note.textContent = s.connectionNote.text;
+    note.style.color = s.connectionNote.kind === "err" ? "var(--destructive)" : "";
+    const link = form.querySelector("[data-lv-link-note]");
+    link.hidden = !s.linkNote;
+    link.textContent = s.linkNote;
+    const bundle = q(form, "bundleId");
+    const wantBundle = dirty.get(form) ? bundle.value : s.values.bundleId;
+    bundle.replaceChildren(new Option("없음", ""), ...s.bundles.map((b) => new Option(b.name, b.id)));
+    bundle.value = s.bundles.some((b) => b.id === wantBundle) ? wantBundle : "";
+    syncBundle(form, s);
+  }
+  function syncBundle(form, s = host.state()) {
+    const id = q(form, "bundleId").value;
+    const picked = s.bundles.find((b) => b.id === id);
+    form.querySelector("[data-lv-bundle-edit]").disabled = !picked;
+    form.querySelector("[data-lv-bundle-delete]").disabled = !picked;
+    const details = form.querySelector("[data-lv-bundle-preview]");
+    details.hidden = !picked;
+    if (picked) {
+      details.querySelector("summary").textContent = `${picked.name} · 내용 보기 (읽기 전용)`;
+      details.querySelector('[data-lv-preview="glossary"]').value = picked.glossary;
+      details.querySelector('[data-lv-preview="freeContext"]').value = picked.freeContext;
+      details.querySelector('[data-lv-preview="incomingVoicePrompt"]').value = picked.incomingVoicePrompt;
+    }
+  }
+  function read(form) {
+    const checked = (n) => q(form, n).checked;
+    const enabled = checked("rebuildTrial"), active = host.state().values;
+    return {
+      connectionId: q(form, "connectionId").value,
+      modelLanguage: q(form, "modelLanguage").value,
+      myLanguage: q(form, "myLanguage").value,
+      batchChars: Math.max(0, Number.parseInt(q(form, "batchChars").value, 10) || 0),
+      rebuildTrial: enabled,
+      translateCards: enabled ? checked("translateCards") : active.translateCards,
+      rebuildTail: enabled ? Number(q(form, "rebuildTail").value) || 20 : active.rebuildTail,
+      rebuildRepairs: enabled ? Number(q(form, "rebuildRepairs").value) || 0 : active.rebuildRepairs,
+      autoTranslate: checked("autoTranslate"),
+      translateMyMessages: checked("translateMyMessages"),
+      showDraftButton: checked("showDraftButton"),
+      healOffscreen: checked("healOffscreen"),
+      excludeThinking: checked("excludeThinking"),
+      protectHtml: checked("protectHtml"),
+      protectCode: checked("protectCode"),
+      excludeRules: q(form, "excludeRules").value,
+      bundleId: q(form, "bundleId").value,
+      voice: host.state().values.voice,
+      asDefault: form.querySelector('[name="lv:asDefault"]')?.checked === true
+    };
+  }
+  function inject(form) {
+    const keepField = form.elements.namedItem("paraKeepTags");
+    if (keepField)
+      hideThinkInField(keepField, () => host.state().values.excludeThinking !== false);
+    if (form.querySelector("[data-lv-sections]"))
+      return;
+    const bar = form.querySelector(".tpg-savebar");
+    if (!bar)
+      return;
+    const wrap = document.createElement("div");
+    wrap.setAttribute("data-lv-sections", "");
+    wrap.style.display = "contents";
+    wrap.innerHTML = build(classesFrom(form), host.state().hasChat);
+    bar.before(wrap);
+    if (!bound.has(form)) {
+      bound.add(form);
+      form.addEventListener("input", (e) => {
+        if (e.target?.closest?.("[data-lv-sections]"))
+          dirty.set(form, true);
+      });
+      form.addEventListener("change", (e) => {
+        const t = e.target;
+        if (!t?.closest?.("[data-lv-sections]"))
+          return;
+        dirty.set(form, true);
+        if (t.name === "lv:rebuildTrial")
+          syncTrialFields(form);
+        if (t.name === "lv:rebuildTrial") {
+          const state = switching.get(form), enabled = q(form, "rebuildTrial").checked;
+          if (state && state.enabled !== enabled) {
+            state[state.enabled ? "on" : "off"] = { autoTranslate: q(form, "autoTranslate").checked, connectionId: q(form, "connectionId").value };
+            const next = state[enabled ? "on" : "off"];
+            q(form, "autoTranslate").checked = next.autoTranslate;
+            q(form, "connectionId").value = next.connectionId;
+            state.enabled = enabled;
+          }
+          syncTrialFields(form);
+        }
+        if (t.name === "lv:bundleId") {
+          syncBundle(form);
+          previewVoice(form);
+        }
+      });
+      form.addEventListener("click", (e) => {
+        const t = e.target?.closest?.("button");
+        if (!t || !t.closest("[data-lv-sections]"))
+          return;
+        const id = q(form, "bundleId").value;
+        if (t.hasAttribute("data-lv-bundle-new"))
+          host.editBundle(null, formGuides(form));
+        else if (t.hasAttribute("data-lv-bundle-edit") && id)
+          host.editBundle(id);
+        else if (t.hasAttribute("data-lv-bundle-delete") && id)
+          host.deleteBundle(id);
+      });
+      form.addEventListener("submit", (event) => {
+        if (bypass.has(form) || stopped)
+          return;
+        const s = host.state();
+        if (!s.ready || !form.querySelector("[data-lv-sections]"))
+          return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        (async () => {
+          let plan = { rest: "", keep: "", moved: [], stayed: [] };
+          let values;
+          let voicePlan = null;
+          let voiceBefore = null;
+          const keepField = form.elements.namedItem("paraKeepTags");
+          const keepBefore = keepField?.value ?? "";
+          const button = form.querySelector(".tpg-save");
+          if (button) {
+            button.disabled = true;
+            button.textContent = "저장 중";
+          }
+          setStatus(form, "설정을 저장하고 있습니다.");
+          try {
+            values = read(form);
+            if (!s.values.rebuildTrial && !values.rebuildTrial)
+              plan = planTagMove(values.excludeRules, keepBefore, values.excludeThinking ? KEEP_TAGS_MAX : 500);
+            const vf = voiceFields(form);
+            voiceBefore = { prompt: vf.text?.value ?? "", enabled: vf.on?.checked ?? false, voice: values.voice };
+            if (!s.values.rebuildTrial && !values.rebuildTrial && vf.text && vf.on) {
+              voicePlan = planRoomVoice(values.bundleId, s.bundles, { prompt: vf.text.value, enabled: vf.on.checked }, values.voice);
+              values = { ...values, voice: voicePlan.voice };
+            }
+            await host.save(values);
+          } catch (e) {
+            setStatus(form, e instanceof Error && e.message ? e.message : "설정을 저장하지 못했습니다.", "error");
+            if (button) {
+              button.disabled = false;
+              button.textContent = "저장";
+            }
+            return;
+          }
+          const note = form.querySelector("[data-lv-tag-moved]");
+          const say = (text) => {
+            if (!note)
+              return;
+            note.textContent = text;
+            note.hidden = !text;
+          };
+          say("");
+          if (keepField && plan.moved.length)
+            keepField.value = plan.keep;
+          const voiceChanged = !!voicePlan && (voicePlan.applied || voicePlan.restored);
+          if (voicePlan && voiceChanged) {
+            const vf = voiceFields(form);
+            if (vf.text && vf.on) {
+              vf.text.value = voicePlan.prompt;
+              vf.on.checked = voicePlan.enabled;
+              vf.on.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+          }
+          dirty.set(form, false);
+          const asDefault = form.querySelector('[name="lv:asDefault"]');
+          if (asDefault)
+            asDefault.checked = false;
+          if (button) {
+            button.disabled = false;
+            button.textContent = "저장";
+          }
+          bypass.add(form);
+          try {
+            form.requestSubmit();
+          } finally {
+            bypass.delete(form);
+          }
+          if (!plan.moved.length && !plan.stayed.length && !voiceChanged)
+            return;
+          const result = await savedResult(form);
+          if (stopped || !form.isConnected)
+            return;
+          if (result !== "success") {
+            if (keepField && plan.moved.length)
+              keepField.value = keepBefore;
+            if (voiceChanged && voiceBefore) {
+              const vf = voiceFields(form);
+              if (vf.text && vf.on) {
+                vf.text.value = voiceBefore.prompt;
+                vf.on.checked = voiceBefore.enabled;
+                vf.on.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+              await host.save({ ...values, voice: voiceBefore.voice, asDefault: false }).catch(() => {});
+            }
+            dirty.set(form, true);
+            return;
+          }
+          if (voicePlan && voiceChanged) {
+            const vn = form.querySelector("[data-lv-voice-note]");
+            const msg = describeVoice(voicePlan, s.bundles.find((b) => b.id === values.bundleId)?.name ?? "", true);
+            if (vn) {
+              vn.textContent = msg;
+              vn.hidden = !msg;
+            }
+            appendStatus(form, msg);
+          }
+          const texts = [];
+          if (plan.moved.length) {
+            q(form, "excludeRules").value = plan.rest;
+            texts.push(`${MOVED_NOTICE} (${plan.moved.map((t) => `<${t}>`).join(" ")})`);
+            await host.save({ ...values, excludeRules: plan.rest, asDefault: false }).catch(() => {});
+          }
+          if (plan.stayed.length)
+            texts.push(stayedNotice(plan.stayed, values.excludeThinking ? KEEP_TAGS_MAX : 500));
+          say(texts.join(" "));
+          if (plan.moved.length)
+            appendStatus(form, MOVED_NOTICE);
+          if (plan.stayed.length)
+            appendStatus(form, stayedNotice(plan.stayed, values.excludeThinking ? KEEP_TAGS_MAX : 500));
+        })();
+      }, true);
+    }
+    fill(form, true);
+  }
+  function scan() {
+    if (stopped)
+      return;
+    for (const form of Array.from(root.querySelectorAll("form.tpg-form")))
+      inject(form);
+  }
+  const observer = new MutationObserver(() => scan());
+  observer.observe(root, { childList: true, subtree: true });
+  scan();
+  return {
+    refresh() {
+      for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
+        if (form.querySelector("[data-lv-sections]"))
+          fill(form, false);
+        else
+          inject(form);
+      }
+    },
+    stop() {
+      stopped = true;
+      hostRef = null;
+      observer.disconnect();
+      for (const el of Array.from(root.querySelectorAll("[data-lv-sections]")))
+        el.remove();
+    }
+  };
+}
 
 // src/host-emu/rebuild-bulk.ts
 function mountBulk(root, host) {
@@ -20,19 +645,24 @@ function mountBulk(root, host) {
     if (running)
       return;
     room = host.room();
+    const classes = classesFrom(root);
     box?.remove();
     box = root.ownerDocument.createElement("div");
     box.setAttribute("data-rebuild-bulk", "");
+    box.className = "w-full min-w-0";
     output = root.ownerDocument.createElement("span");
     output.setAttribute("role", "status");
+    output.className = classes.help;
     stop = root.ownerDocument.createElement("button");
     stop.type = "button";
     stop.textContent = "중지";
     stop.setAttribute("data-rebuild-bulk-stop", "");
+    stop.className = button.className || classes.button;
     stop.addEventListener("click", cancel);
     box.append(output, stop);
     if (host.cardsEnabled?.()) {
       const note = root.ownerDocument.createElement("p");
+      note.className = classes.help;
       note.textContent = "카드는 현재 화면에 표시된 것만 함께 번역합니다.";
       box.append(note);
     }
@@ -48,7 +678,7 @@ function mountBulk(root, host) {
     host.run(room, host.cards()).then((value) => {
       if (disposed || host.room() !== current || !host.enabled() || !output)
         return;
-      output.textContent = `일괄 번역 ${value.stopped ? "중지" : "완료"}: 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 건너뜀 ${value.skipped}개 · 남음 ${value.total - value.processed}개`;
+      output.textContent = `일괄 번역 ${value.stopped ? "중지" : "완료"}: 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 중지됨 ${value.cancelled}개 · 건너뜀 ${value.skipped}개 · 남음 ${value.total - value.processed}개`;
     }).catch((error) => {
       if (!disposed && output && host.room() === current && host.enabled())
         output.textContent = error instanceof Error ? error.message : "일괄 번역을 시작하지 못했습니다.";
@@ -64,7 +694,7 @@ function mountBulk(root, host) {
     progress(chat, value) {
       if (!running || chat !== room || host.room() !== room || !host.enabled() || !output)
         return;
-      output.textContent = `일괄 번역 중… ${value.processed}/${value.total} · 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개`;
+      output.textContent = `일괄 번역 중… ${value.processed}/${value.total} · 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 중지됨 ${value.cancelled}개`;
     },
     reset() {
       cancel();
@@ -1298,21 +1928,6 @@ ${instruction}`;
   }
 });
 
-// src/translate/glossary.ts
-function parseGlossary(raw) {
-  const pairs = [];
-  for (const line of raw.split(/\r?\n/u)) {
-    const separator = line.indexOf("=");
-    if (separator < 1)
-      continue;
-    const left = line.slice(0, separator).trim();
-    const right = line.slice(separator + 1).trim();
-    if (left && right)
-      pairs.push({ left, right });
-  }
-  return pairs;
-}
-
 // src/core/guides.ts
 var EMPTY_GUIDES = Object.freeze({ glossary: "", context: "", voice: "" });
 function roomFields(store, roomId) {
@@ -1432,17 +2047,6 @@ var SETTINGS_FIELDS = Object.freeze({
 // src/host/input.ts
 function draftStillCurrent(before, current) {
   return current.connected && current.room === before.room && current.source === before.source && current.enabled === before.enabled;
-}
-
-// src/uuid.ts
-function newId(ctx) {
-  if (typeof ctx?.uuid?.v4 === "function")
-    return ctx.uuid.v4();
-  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = bytes[6] & 15 | 64;
-  bytes[8] = bytes[8] & 63 | 128;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 // src/translate/protect.ts
@@ -2723,42 +3327,6 @@ function settingsFor(store, chatId) {
 function effectiveConnectionId(store, chatId) {
   return settingsFor(store, chatId).connectionId || store.defaults.connectionId;
 }
-// src/bundles.ts
-var BUNDLE_EDIT_NOTE = "저장하면 이 묶음을 사용하는 모든 방의 다음 번역부터 반영됩니다. 단 대사 지침은 방의 「대사 지침」에 적히므로, 이미 열려 있는 화면에서는 페이지를 새로고침한 뒤의 응답 번역부터 반영됩니다.";
-function outgoingBundleBlocks(bundle) {
-  const pairs = parseGlossary(bundle.glossary);
-  return [
-    pairs.length ? `## Glossary (apply in both directions)
-${pairs.map((p) => `${p.left} = ${p.right}`).join(`
-`)}` : "",
-    bundle.freeContext.trim() ? `## Additional guidance
-${bundle.freeContext.trim()}` : ""
-  ].filter(Boolean);
-}
-function planRoomVoice(bundleId, bundles, room, voice) {
-  const known = bundles.find((b) => b.id === bundleId);
-  const target = known ? bundleId : "";
-  if (target === voice.from)
-    return { ...room, voice, restored: false, applied: false, replaced: false };
-  let { prompt, enabled } = room;
-  let restored = false;
-  if (voice.from && voice.backupSaved) {
-    prompt = voice.backupPrompt;
-    enabled = voice.backupEnabled;
-    restored = true;
-  }
-  let next = { from: target, backupSaved: false, backupPrompt: "", backupEnabled: false };
-  let applied = false;
-  let replaced = false;
-  if (known && known.incomingVoicePrompt.trim()) {
-    next = { from: target, backupSaved: true, backupPrompt: prompt, backupEnabled: enabled };
-    replaced = prompt.trim() !== "";
-    prompt = known.incomingVoicePrompt;
-    enabled = true;
-    applied = true;
-  }
-  return { prompt, enabled, voice: next, restored, applied, replaced };
-}
 // src/translate/prompt.ts
 var pure = createAssembly({ currentScope: () => ({}), storedConfig: { presets: [] }, paragraph: {} });
 var glossarySection = pure.glossarySection;
@@ -2769,69 +3337,6 @@ var LIVE_PROMPT_PRESET_IDS = pure.LIVE_PROMPT_PRESET_IDS;
 var BLOCK = "div|svg|table|ul|ol|details|blockquote|figure|pre|section|article|header|footer|main|aside|nav";
 var OPEN = new RegExp(`<(?:${BLOCK})(?:\\s[^<>]*)?>`, "gi");
 var CLOSE = new RegExp(`<\\/(?:${BLOCK})\\s*>`, "gi");
-
-// src/adapter/think-tags.ts
-var THINK_TAGS = ["think", "thinking", "reasoning"];
-var LIMIT = 500;
-var USER_KEEP_TAGS_MAX = LIMIT - THINK_TAGS.join(" ").length - 1;
-function withThinkTags(raw, enabled = true) {
-  if (!enabled)
-    return String(raw ?? "");
-  return [...THINK_TAGS, String(raw ?? "").trim()].filter(Boolean).join(" ");
-}
-function thinkAwareStorage(inner) {
-  let saved = "";
-  let enabled = true;
-  let supplied = "";
-  const unprefix = (text) => {
-    const clipped = supplied.slice(0, LIMIT);
-    if (text === clipped)
-      return saved;
-    const visible = clipped.slice(THINK_TAGS.join(" ").length + 1);
-    if (saved.length > USER_KEEP_TAGS_MAX && text === visible)
-      return saved;
-    return text;
-  };
-  const seen = (r) => {
-    enabled = r?.lvExcludeThinking !== false;
-    const c = r?.config && typeof r.config === "object" ? r.config : {};
-    const raw = c.paragraph?.keepTags;
-    saved = typeof raw === "string" ? raw : "";
-    if (!enabled)
-      return r;
-    supplied = withThinkTags(saved);
-    return { ...r ?? {}, config: { ...c, paragraph: { ...c.paragraph ?? {}, keepTags: supplied } } };
-  };
-  return {
-    ...inner,
-    get: async () => seen(await inner.get()),
-    patch: async (p) => {
-      const c = p.config;
-      const out = enabled && c && typeof c === "object" && c.paragraph && typeof c.paragraph === "object" && typeof c.paragraph.keepTags === "string" ? { ...p, config: { ...c, paragraph: { ...c.paragraph, keepTags: unprefix(c.paragraph.keepTags) } } } : p;
-      return seen(await inner.patch(out));
-    }
-  };
-}
-function hideThinkInField(field, enabled = () => true) {
-  const visible = (v) => enabled() && (v === THINK_TAGS.join(" ") || v.startsWith(THINK_TAGS.join(" ") + " ")) ? v.slice(THINK_TAGS.join(" ").length).replace(/^ /, "") : v;
-  if (field.hasAttribute("data-lv-think-hidden"))
-    return;
-  field.setAttribute("data-lv-think-hidden", "");
-  const own = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-  if (!own?.get || !own.set)
-    return;
-  const { get, set } = own;
-  Object.defineProperty(field, "value", {
-    configurable: true,
-    get() {
-      return get.call(this);
-    },
-    set(v) {
-      set.call(this, visible(v));
-    }
-  });
-  set.call(field, visible(get.call(field)));
-}
 
 // src/host/legacy-inline.ts
 var WRAPPERS = new Set("strong b em i u s del ins span font mark a small big sub sup q abbr cite".split(" "));
@@ -11857,10 +12362,10 @@ var UTILS = [
   ["translate-x-4", "transform:translateX(1rem)"],
   ["sr-only", "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0"]
 ];
-var esc = (c) => c.replace(/[!.[\]()/:%]/g, (m) => `\\${m}`);
+var esc2 = (c) => c.replace(/[!.[\]()/:%]/g, (m) => `\\${m}`);
 function utilities() {
   const scoped = (sel) => SCOPE.split(",").map((s) => `${s.trim()} ${sel}`).join(",");
-  const rules = UTILS.map(([c, d]) => `${scoped(`.${esc(c)}`)}{${d}}`);
+  const rules = UTILS.map(([c, d]) => `${scoped(`.${esc2(c)}`)}{${d}}`);
   const states = [
     scoped(".hover\\:bg-\\[var\\(--accent\\)\\]:hover") + "{background-color:var(--accent)}",
     scoped(".hover\\:text-\\[var\\(--foreground\\)\\]:hover") + "{color:var(--foreground)}",
@@ -12272,505 +12777,6 @@ ${MARKER_INSTRUCTION}` };
 ${done.get(i.id)}
 </segment>`).join(`
 `) };
-  };
-}
-
-// src/host-emu/lv-form.ts
-var FALLBACK = {
-  label: "text-[0.6875rem] font-medium text-[var(--muted-foreground)]",
-  select: "mt-0.5 w-full rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40",
-  input: "mari-chrome-field mt-0.5 w-full !rounded-md px-3 py-2 text-xs",
-  textarea: "mt-0.5 w-full resize-y rounded-lg bg-[var(--secondary)] px-3 py-2 text-xs leading-relaxed outline-none ring-1 ring-transparent transition-shadow focus:ring-[var(--primary)]/40",
-  help: "text-[0.625rem] leading-relaxed text-[var(--marinara-chat-chrome-panel-muted)]",
-  title: "text-xs font-semibold text-[var(--foreground)]",
-  button: "flex shrink-0 items-center gap-1 rounded-md bg-[var(--secondary)] px-2 py-0.5 text-[0.625rem] text-[var(--muted-foreground)] ring-1 ring-[var(--border)] transition-colors hover:bg-[var(--accent)] hover:text-[var(--foreground)]",
-  row: "flex scroll-mt-3 items-center gap-3 p-2 transition-colors justify-between rounded-lg px-3 py-2.5 text-left bg-[var(--secondary)] hover:bg-[var(--accent)]"
-};
-function classesFrom(form) {
-  const pick = (sel, fallback) => form.querySelector(sel)?.getAttribute("class")?.trim() || fallback;
-  return {
-    label: pick(".tpg-group > div > label", FALLBACK.label),
-    select: pick('select[name="outgoingPresetId"]', FALLBACK.select),
-    input: pick('input[name="paraKeepTags"]', FALLBACK.input),
-    textarea: pick('textarea[name="freeContext"]', FALLBACK.textarea),
-    help: pick(".tpg-group > div > p, .tpg-group p", FALLBACK.help),
-    title: pick(".tpg-group > h5", FALLBACK.title),
-    button: pick("[data-tpg-add]", FALLBACK.button),
-    row: FALLBACK.row
-  };
-}
-var esc2 = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-var seq = 0;
-function switchRow(cls, name, title, description = "") {
-  const id = `lv-switch-${++seq}`;
-  return `<div class="${cls.row}" data-tpg-switch data-lv-switch="${name}">
-      <span class="min-w-0 text-[0.6875rem] font-medium"><span class="inline-flex min-w-0 items-center gap-1.5"><label for="${id}" class="min-w-0 cursor-pointer">${esc2(title)}</label></span>${description ? `<label for="${id}" class="mt-0.5 block text-[0.625rem] leading-relaxed text-[var(--marinara-chat-chrome-panel-muted)] cursor-pointer">${esc2(description)}</label>` : ""}</span>
-      <span class="inline-flex shrink-0 items-center gap-1.5"><label for="${id}" class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer"><input id="${id}" type="checkbox" name="lv:${name}" class="peer sr-only"><span aria-hidden="true" data-settings-switch-track="true" class="inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors bg-[var(--border)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--ring)]"><span data-settings-switch-thumb="true" class="pointer-events-none block h-4 w-4 shrink-0 rounded-full bg-[var(--background)] shadow-sm ring-1 ring-[var(--border)] transition-transform"></span></span></label></span>
-    </div>`;
-}
-function build(cls, hasChat) {
-  const field = (label, control) => `<div><label class="${cls.label}">${esc2(label)}</label>${control}</div>`;
-  const input = (name, extra = "") => `<input name="lv:${name}" class="${cls.input}" autocomplete="off" spellcheck="false" ${extra}>`;
-  return `
-      <section class="tpg-group" data-lv-section="basic">
-        <h5 class="${cls.title}">번역 연결·언어</h5>
-        ${field("번역에 쓸 AI 연결", `<select name="lv:connectionId" class="${cls.select}" aria-label="번역에 쓸 AI 연결"></select>`)}
-        <p class="${cls.help}" data-lv-connection-note></p>
-        <p class="${cls.help}" data-lv-link-note hidden></p>
-        ${field("모델 언어 (내 메시지를 이 언어로)", input("modelLanguage"))}
-        ${field("내 언어 (응답을 이 언어로)", input("myLanguage"))}
-        ${field("한 번에 번역할 최대 글자수 (긴 메시지를 나눌 때)", input("batchChars", 'inputmode="numeric" placeholder="비워 두면 원작 기본값(6000자)"'))}
-        <p class="${cls.help}">문단 번역은 문단을 묶어 한 번에 보냅니다. 숫자를 적으면 한 번에 보내는 문단의 글자 합이 그 수를 넘지 않게 나눠 번역합니다(문단 하나가 그보다 길면 그 문단만 따로 보냅니다). 비워 두면 원작이 하던 대로 합니다.</p>
-        ${switchRow(cls, "autoTranslate", "AI 응답 자동 번역")}
-        ${switchRow(cls, "rebuildTrial", "새 번역 엔진 사용(시험용)", "기본 꺼짐. 켜면 메시지 단추·설정·입력창 번역·자동 번역과 보충을 새 경로로 처리합니다.")}
-        <p class="${cls.help}">새 엔진 설정은 번역 연결을 포함해 따로 저장됩니다.</p>
-        <div data-lv-trial-fields hidden>
-        ${switchRow(cls, "translateCards", "다른 확장 카드도 번역", "기본 꺼짐. Pocket 본문·음성 대본을 생성 종료 뒤 카드당 한 번 요청합니다. 이름·시각·고정 UI는 그대로 둡니다.")}
-        <p class="${cls.help}" data-lv-card-diagnostic hidden></p>
-        ${field("시험용 끝 메시지 조회 개수", input("rebuildTail", 'type="number" min="1"'))}
-        ${field("자동 보충 재시도 횟수", input("rebuildRepairs", 'type="number" min="0"'))}
-        </div>
-        ${switchRow(cls, "translateMyMessages", "내 메시지를 보내기 전에 번역", "채팅에는 번역문이 남습니다.")}
-        ${switchRow(cls, "showDraftButton", "입력창 옆에 번역 버튼 표시")}
-        ${switchRow(cls, "healOffscreen", "화면에 나타날 때 빠진 칸 자동 보충 번역 (모델 호출 1회 추가)", "화면 밖에서 번역된 메시지가 화면에 나타났을 때 번역이 빠진 칸이 있으면 한 번 자동으로 이어서 번역합니다. 끄면 빠진 칸은 「이어서 번역」 버튼으로 채웁니다.")}
-      </section>
-      <section class="tpg-group" data-lv-section="exclude">
-        <h5 class="${cls.title}">번역하지 않을 부분</h5>
-        ${switchRow(cls, "excludeThinking", "생각 블록 번역 제외", "기본 켜짐. think·thinking·reasoning 블록을 번역 요청에서 빼고 원문으로 둡니다. Lumiverse의 생각 자동 분리(Auto-parse)가 켜져 있으면 화면에 보이는 메시지는 대개 이미 걷혀 있어 차이가 없습니다. 자동 분리를 끈 경우, 구분자와 다른 생각 태그, 화면 밖 번역, 가져오거나 고친 메시지에 적용됩니다. 끄면 원작처럼 별도로 제외하지 않습니다.")}
-        ${switchRow(cls, "protectHtml", "HTML 태그·속성, <style>, <script> 는 그대로 두고 글자만 번역")}
-        ${switchRow(cls, "protectCode", "코드 블록(```) 은 번역하지 않음")}
-        <p class="${cls.help}">태그 이름으로 빼는 것은 위 「문단 번역」의 「번역에서 제외할 태그」에 적으세요(원작 기능: 번역 요청에 보내지 않고 번역 화면에 원문 그대로 둡니다). 아래 제외 규칙은 글자 규칙만 받습니다. &lt;태그&gt; 줄을 적고 저장하면 그 태그는 「번역에서 제외할 태그」로 옮겨집니다. 생각 블록 번역 제외를 켜면 think·thinking·reasoning을 목록에 적지 않아도 됩니다. 끈 경우에도 목록에 직접 적은 태그는 원작처럼 제외됩니다.</p>
-        ${field("제외 규칙 (한 줄에 하나)", `<textarea name="lv:excludeRules" class="${cls.textarea}" rows="3" spellcheck="false" placeholder="/HP: \\d+\\/\\d+/
-[상태창] ... [/상태창]"></textarea>`)}
-        <p class="${cls.help}" data-lv-tag-moved hidden></p>
-        <p class="${cls.help}">/정규식/ 은 일치하는 부분, 시작 ... 끝 은 그 사이 전체를 번역에 보내지 않고 번역 화면에 원문 그대로 둡니다(여러 문단에 걸쳐도 됩니다). {{매크로}} 는 항상 그대로 둡니다.</p>
-      </section>
-      <section class="tpg-group" data-lv-section="bundle">
-        <h5 class="${cls.title}">번역 지침 묶음</h5>
-        ${field("이 방의 묶음", `<select name="lv:bundleId" class="${cls.select}" aria-label="이 방의 묶음"></select>`)}
-        <div class="tpg-inline-actions">
-          <button type="button" class="${cls.button}" data-lv-bundle-new>새 묶음 만들기</button>
-          <button type="button" class="${cls.button}" data-lv-bundle-edit>묶음 편집</button>
-          <button type="button" class="${cls.button}" data-lv-bundle-delete>삭제</button>
-        </div>
-        <p class="${cls.help}">묶음의 단어집·추가 지침은 내 메시지 번역에 더해집니다(응답 번역의 단어장·기타 지침은 위의 원작 설정에서 합니다). 묶음의 대사 지침은 묶음을 고르고 저장할 때 이 방의 위 「대사 지침」에 적혀 켜지고(응답 번역에 쓰입니다), 그동안 방에 있던 대사 지침은 묶음을 바꾸거나 「없음」으로 하면 되돌아옵니다. 「새 묶음 만들기」는 위 원작 설정에 지금 적힌 내용(저장 전이어도)을 가져옵니다. 선택은 아래 저장 버튼으로 적용합니다.</p>
-        <p class="${cls.help}" data-lv-voice-note hidden></p>
-        <details data-lv-bundle-preview hidden><summary class="${cls.help}"></summary>
-          <label class="${cls.label}">단어집</label><textarea readonly class="${cls.textarea}" rows="2" data-lv-preview="glossary" placeholder="내용 없음"></textarea>
-          <label class="${cls.label}">추가 지침</label><textarea readonly class="${cls.textarea}" rows="2" data-lv-preview="freeContext" placeholder="내용 없음"></textarea>
-          <label class="${cls.label}">대사 지침</label><textarea readonly class="${cls.textarea}" rows="2" data-lv-preview="incomingVoicePrompt" placeholder="내용 없음"></textarea>
-        </details>
-        ${hasChat ? switchRow(cls, "asDefault", "새 채팅의 기본값으로도 저장", "위 설정을 앞으로 만드는 채팅의 기본값으로도 저장합니다.") : ""}
-      </section>`;
-}
-var TAG_LINE = /^\s*<\s*([A-Za-z][\w:.-]*)\s*\/?>\s*$/;
-function mergeKeepTags(have, names) {
-  const known = new Set(have.split(/[\s,;]+/).map((t) => t.replace(/^<|>$/g, "").toLowerCase()).filter(Boolean));
-  const add = names.filter((n) => !known.has(n));
-  return add.length ? [have.trim(), ...add].filter(Boolean).join(" ") : have;
-}
-var MOVED_NOTICE = "태그는 위 「번역에서 제외할 태그」로 옮겼습니다.";
-var KEEP_TAGS_MAX = USER_KEEP_TAGS_MAX;
-function planTagMove(rules, keepText, max = KEEP_TAGS_MAX) {
-  const lines = rules.split(/\r?\n/);
-  let keep = keepText;
-  const moved = [];
-  const stayed = [];
-  const out = [];
-  for (const line of lines) {
-    const m = TAG_LINE.exec(line);
-    if (!m) {
-      out.push(line);
-      continue;
-    }
-    const name = m[1].toLowerCase();
-    if (moved.includes(name))
-      continue;
-    const next = mergeKeepTags(keep, [name]);
-    if (next.length > max && next !== keep) {
-      if (!stayed.includes(name))
-        stayed.push(name);
-      out.push(line);
-      continue;
-    }
-    keep = next;
-    moved.push(name);
-  }
-  return { rest: moved.length ? out.join(`
-`).replace(/^\s*\n+|\n+\s*$/g, "") : rules, keep, moved, stayed };
-}
-var stayedNotice = (names, max = KEEP_TAGS_MAX) => `${names.map((t) => `<${t}>`).join(" ")}: 「번역에서 제외할 태그」가 길이 한도(${max}자)를 넘어 옮기지 못했습니다. 제외 규칙에 그대로 두었고 그대로 동작합니다.`;
-function savedResult(form) {
-  const status = form.querySelector("[data-tpg-status]");
-  return new Promise((resolve) => {
-    if (!status)
-      return resolve("timeout");
-    let o = null;
-    const finish = (r) => {
-      o?.disconnect();
-      resolve(r);
-    };
-    const check = () => {
-      if (status.dataset.kind === "success")
-        finish("success");
-      else if (status.dataset.kind === "error")
-        finish("error");
-    };
-    o = new MutationObserver(check);
-    o.observe(status, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["data-kind"] });
-    setTimeout(() => finish("timeout"), 8000);
-    check();
-  });
-}
-function appendStatus(form, text) {
-  const status = form.querySelector("[data-tpg-status]");
-  if (status && !status.textContent?.includes(text))
-    status.textContent = `${status.textContent ?? ""} ${text}`.trim();
-}
-function formGuides(form) {
-  const text = (name) => form.elements.namedItem(name)?.value ?? "";
-  return { glossary: text("glossary"), freeContext: text("freeContext"), incomingVoicePrompt: text("incomingVoicePrompt") };
-}
-var voiceFields = (form) => ({
-  text: form.elements.namedItem("incomingVoicePrompt"),
-  on: form.elements.namedItem("incomingVoiceEnabled")
-});
-function describeVoice(plan, bundleName, saved) {
-  const parts = [];
-  if (plan.restored)
-    parts.push(saved ? "이 방의 「대사 지침」을 묶음 적용 전 값으로 되돌렸습니다." : "저장하면 이 방의 「대사 지침」이 묶음 적용 전 값으로 되돌아옵니다.");
-  if (plan.applied) {
-    parts.push(saved ? `묶음 「${bundleName}」의 대사 지침을 이 방의 「대사 지침」에 적고 켰습니다(응답 번역에 쓰입니다).` : `저장하면 묶음 「${bundleName}」의 대사 지침이 이 방의 「대사 지침」에 적히고 켜집니다(응답 번역에 쓰입니다).`);
-    if (plan.replaced)
-      parts.push("이 방에 있던 대사 지침은 묶음을 바꾸거나 「없음」으로 하면 되돌아옵니다.");
-  }
-  return parts.join(" ");
-}
-function previewVoice(form) {
-  const note = form.querySelector("[data-lv-voice-note]");
-  if (!note)
-    return;
-  const f = voiceFields(form);
-  const st = hostRef?.state();
-  if (!f.text || !f.on || !st?.ready)
-    return;
-  const id = form.querySelector('[name="lv:bundleId"]').value;
-  const plan = planRoomVoice(id, st.bundles, { prompt: f.text.value, enabled: f.on.checked }, st.values.voice);
-  const text = describeVoice(plan, st.bundles.find((b) => b.id === id)?.name ?? "", false);
-  note.textContent = text;
-  note.hidden = !text;
-}
-var hostRef = null;
-var q = (form, name) => form.querySelector(`[name="lv:${name}"]`);
-function syncTrialFields(form) {
-  const enabled = q(form, "rebuildTrial").checked;
-  const fields = form.querySelector("[data-lv-trial-fields]");
-  if (fields)
-    fields.hidden = !enabled;
-  for (const input of Array.from(form.querySelectorAll('[name="lv:rebuildTail"], [name="lv:rebuildRepairs"], [name="lv:translateCards"]')))
-    input.disabled = !enabled;
-}
-function mountLvForm(root, host) {
-  hostRef = host;
-  const bound = new WeakSet;
-  const switching = new WeakMap;
-  const dirty = new WeakMap;
-  const chatOf = new WeakMap;
-  const bypass = new WeakSet;
-  let stopped = false;
-  function setStatus(form, message, kind = "info") {
-    const status = form.querySelector("[data-tpg-status]");
-    if (!status)
-      return;
-    status.textContent = message;
-    status.dataset.kind = kind;
-  }
-  function fill(form, force) {
-    const state = host.state();
-    const s = { ...state, values: { ...state.values, ...state.trialFields } };
-    const section = form.querySelector("[data-lv-sections]");
-    if (!section || !s.ready)
-      return;
-    const chatChanged = chatOf.get(form) !== s.chatKey;
-    chatOf.set(form, s.chatKey);
-    if (chatChanged || force)
-      dirty.set(form, false);
-    if (dirty.get(form)) {
-      fillLists(form, s);
-      return;
-    }
-    fillLists(form, s);
-    q(form, "rebuildTail").value = String(s.values.rebuildTail ?? 20);
-    q(form, "rebuildRepairs").value = String(s.values.rebuildRepairs ?? 1);
-    q(form, "modelLanguage").value = s.values.modelLanguage;
-    q(form, "myLanguage").value = s.values.myLanguage;
-    q(form, "batchChars").value = s.values.batchChars > 0 ? String(s.values.batchChars) : "";
-    q(form, "excludeRules").value = s.values.excludeRules;
-    switching.set(form, { enabled: s.values.rebuildTrial === true, on: state.trialFields?.rooms?.[s.chatKey] ?? state.trialFields?.rooms?.[""] ?? { autoTranslate: s.values.autoTranslate, connectionId: s.values.connectionId }, off: { autoTranslate: s.values.autoTranslate, connectionId: s.values.connectionId } });
-    for (const k of ["rebuildTrial", "translateCards", "autoTranslate", "translateMyMessages", "showDraftButton", "healOffscreen", "excludeThinking", "protectHtml", "protectCode"])
-      q(form, k).checked = s.values[k] === true;
-    syncTrialFields(form);
-    const asDefault = form.querySelector('[name="lv:asDefault"]');
-    if (asDefault)
-      asDefault.checked = false;
-    form.dispatchEvent(new Event("change"));
-  }
-  function fillLists(form, s) {
-    const conn = q(form, "connectionId");
-    const wantConn = dirty.get(form) ? conn.value : s.values.connectionId;
-    conn.replaceChildren(...s.connections.map(([v, l]) => new Option(l, v)));
-    conn.value = wantConn;
-    const note = form.querySelector("[data-lv-connection-note]");
-    note.textContent = s.connectionNote.text;
-    note.style.color = s.connectionNote.kind === "err" ? "var(--destructive)" : "";
-    const link = form.querySelector("[data-lv-link-note]");
-    link.hidden = !s.linkNote;
-    link.textContent = s.linkNote;
-    const bundle = q(form, "bundleId");
-    const wantBundle = dirty.get(form) ? bundle.value : s.values.bundleId;
-    bundle.replaceChildren(new Option("없음", ""), ...s.bundles.map((b) => new Option(b.name, b.id)));
-    bundle.value = s.bundles.some((b) => b.id === wantBundle) ? wantBundle : "";
-    syncBundle(form, s);
-  }
-  function syncBundle(form, s = host.state()) {
-    const id = q(form, "bundleId").value;
-    const picked = s.bundles.find((b) => b.id === id);
-    form.querySelector("[data-lv-bundle-edit]").disabled = !picked;
-    form.querySelector("[data-lv-bundle-delete]").disabled = !picked;
-    const details = form.querySelector("[data-lv-bundle-preview]");
-    details.hidden = !picked;
-    if (picked) {
-      details.querySelector("summary").textContent = `${picked.name} · 내용 보기 (읽기 전용)`;
-      details.querySelector('[data-lv-preview="glossary"]').value = picked.glossary;
-      details.querySelector('[data-lv-preview="freeContext"]').value = picked.freeContext;
-      details.querySelector('[data-lv-preview="incomingVoicePrompt"]').value = picked.incomingVoicePrompt;
-    }
-  }
-  function read(form) {
-    const checked = (n) => q(form, n).checked;
-    const enabled = checked("rebuildTrial"), active = host.state().values;
-    return {
-      connectionId: q(form, "connectionId").value,
-      modelLanguage: q(form, "modelLanguage").value,
-      myLanguage: q(form, "myLanguage").value,
-      batchChars: Math.max(0, Number.parseInt(q(form, "batchChars").value, 10) || 0),
-      rebuildTrial: enabled,
-      translateCards: enabled ? checked("translateCards") : active.translateCards,
-      rebuildTail: enabled ? Number(q(form, "rebuildTail").value) || 20 : active.rebuildTail,
-      rebuildRepairs: enabled ? Number(q(form, "rebuildRepairs").value) || 0 : active.rebuildRepairs,
-      autoTranslate: checked("autoTranslate"),
-      translateMyMessages: checked("translateMyMessages"),
-      showDraftButton: checked("showDraftButton"),
-      healOffscreen: checked("healOffscreen"),
-      excludeThinking: checked("excludeThinking"),
-      protectHtml: checked("protectHtml"),
-      protectCode: checked("protectCode"),
-      excludeRules: q(form, "excludeRules").value,
-      bundleId: q(form, "bundleId").value,
-      voice: host.state().values.voice,
-      asDefault: form.querySelector('[name="lv:asDefault"]')?.checked === true
-    };
-  }
-  function inject(form) {
-    const keepField = form.elements.namedItem("paraKeepTags");
-    if (keepField)
-      hideThinkInField(keepField, () => host.state().values.excludeThinking !== false);
-    if (form.querySelector("[data-lv-sections]"))
-      return;
-    const bar = form.querySelector(".tpg-savebar");
-    if (!bar)
-      return;
-    const wrap = document.createElement("div");
-    wrap.setAttribute("data-lv-sections", "");
-    wrap.style.display = "contents";
-    wrap.innerHTML = build(classesFrom(form), host.state().hasChat);
-    bar.before(wrap);
-    if (!bound.has(form)) {
-      bound.add(form);
-      form.addEventListener("input", (e) => {
-        if (e.target?.closest?.("[data-lv-sections]"))
-          dirty.set(form, true);
-      });
-      form.addEventListener("change", (e) => {
-        const t = e.target;
-        if (!t?.closest?.("[data-lv-sections]"))
-          return;
-        dirty.set(form, true);
-        if (t.name === "lv:rebuildTrial")
-          syncTrialFields(form);
-        if (t.name === "lv:rebuildTrial") {
-          const state = switching.get(form), enabled = q(form, "rebuildTrial").checked;
-          if (state && state.enabled !== enabled) {
-            state[state.enabled ? "on" : "off"] = { autoTranslate: q(form, "autoTranslate").checked, connectionId: q(form, "connectionId").value };
-            const next = state[enabled ? "on" : "off"];
-            q(form, "autoTranslate").checked = next.autoTranslate;
-            q(form, "connectionId").value = next.connectionId;
-            state.enabled = enabled;
-          }
-          syncTrialFields(form);
-        }
-        if (t.name === "lv:bundleId") {
-          syncBundle(form);
-          previewVoice(form);
-        }
-      });
-      form.addEventListener("click", (e) => {
-        const t = e.target?.closest?.("button");
-        if (!t || !t.closest("[data-lv-sections]"))
-          return;
-        const id = q(form, "bundleId").value;
-        if (t.hasAttribute("data-lv-bundle-new"))
-          host.editBundle(null, formGuides(form));
-        else if (t.hasAttribute("data-lv-bundle-edit") && id)
-          host.editBundle(id);
-        else if (t.hasAttribute("data-lv-bundle-delete") && id)
-          host.deleteBundle(id);
-      });
-      form.addEventListener("submit", (event) => {
-        if (bypass.has(form) || stopped)
-          return;
-        const s = host.state();
-        if (!s.ready || !form.querySelector("[data-lv-sections]"))
-          return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        (async () => {
-          let plan = { rest: "", keep: "", moved: [], stayed: [] };
-          let values;
-          let voicePlan = null;
-          let voiceBefore = null;
-          const keepField = form.elements.namedItem("paraKeepTags");
-          const keepBefore = keepField?.value ?? "";
-          const button = form.querySelector(".tpg-save");
-          if (button) {
-            button.disabled = true;
-            button.textContent = "저장 중";
-          }
-          setStatus(form, "설정을 저장하고 있습니다.");
-          try {
-            values = read(form);
-            if (!s.values.rebuildTrial && !values.rebuildTrial)
-              plan = planTagMove(values.excludeRules, keepBefore, values.excludeThinking ? KEEP_TAGS_MAX : 500);
-            const vf = voiceFields(form);
-            voiceBefore = { prompt: vf.text?.value ?? "", enabled: vf.on?.checked ?? false, voice: values.voice };
-            if (!s.values.rebuildTrial && !values.rebuildTrial && vf.text && vf.on) {
-              voicePlan = planRoomVoice(values.bundleId, s.bundles, { prompt: vf.text.value, enabled: vf.on.checked }, values.voice);
-              values = { ...values, voice: voicePlan.voice };
-            }
-            await host.save(values);
-          } catch (e) {
-            setStatus(form, e instanceof Error && e.message ? e.message : "설정을 저장하지 못했습니다.", "error");
-            if (button) {
-              button.disabled = false;
-              button.textContent = "저장";
-            }
-            return;
-          }
-          const note = form.querySelector("[data-lv-tag-moved]");
-          const say = (text) => {
-            if (!note)
-              return;
-            note.textContent = text;
-            note.hidden = !text;
-          };
-          say("");
-          if (keepField && plan.moved.length)
-            keepField.value = plan.keep;
-          const voiceChanged = !!voicePlan && (voicePlan.applied || voicePlan.restored);
-          if (voicePlan && voiceChanged) {
-            const vf = voiceFields(form);
-            if (vf.text && vf.on) {
-              vf.text.value = voicePlan.prompt;
-              vf.on.checked = voicePlan.enabled;
-              vf.on.dispatchEvent(new Event("change", { bubbles: true }));
-            }
-          }
-          dirty.set(form, false);
-          const asDefault = form.querySelector('[name="lv:asDefault"]');
-          if (asDefault)
-            asDefault.checked = false;
-          if (button) {
-            button.disabled = false;
-            button.textContent = "저장";
-          }
-          bypass.add(form);
-          try {
-            form.requestSubmit();
-          } finally {
-            bypass.delete(form);
-          }
-          if (!plan.moved.length && !plan.stayed.length && !voiceChanged)
-            return;
-          const result = await savedResult(form);
-          if (stopped || !form.isConnected)
-            return;
-          if (result !== "success") {
-            if (keepField && plan.moved.length)
-              keepField.value = keepBefore;
-            if (voiceChanged && voiceBefore) {
-              const vf = voiceFields(form);
-              if (vf.text && vf.on) {
-                vf.text.value = voiceBefore.prompt;
-                vf.on.checked = voiceBefore.enabled;
-                vf.on.dispatchEvent(new Event("change", { bubbles: true }));
-              }
-              await host.save({ ...values, voice: voiceBefore.voice, asDefault: false }).catch(() => {});
-            }
-            dirty.set(form, true);
-            return;
-          }
-          if (voicePlan && voiceChanged) {
-            const vn = form.querySelector("[data-lv-voice-note]");
-            const msg = describeVoice(voicePlan, s.bundles.find((b) => b.id === values.bundleId)?.name ?? "", true);
-            if (vn) {
-              vn.textContent = msg;
-              vn.hidden = !msg;
-            }
-            appendStatus(form, msg);
-          }
-          const texts = [];
-          if (plan.moved.length) {
-            q(form, "excludeRules").value = plan.rest;
-            texts.push(`${MOVED_NOTICE} (${plan.moved.map((t) => `<${t}>`).join(" ")})`);
-            await host.save({ ...values, excludeRules: plan.rest, asDefault: false }).catch(() => {});
-          }
-          if (plan.stayed.length)
-            texts.push(stayedNotice(plan.stayed, values.excludeThinking ? KEEP_TAGS_MAX : 500));
-          say(texts.join(" "));
-          if (plan.moved.length)
-            appendStatus(form, MOVED_NOTICE);
-          if (plan.stayed.length)
-            appendStatus(form, stayedNotice(plan.stayed, values.excludeThinking ? KEEP_TAGS_MAX : 500));
-        })();
-      }, true);
-    }
-    fill(form, true);
-  }
-  function scan() {
-    if (stopped)
-      return;
-    for (const form of Array.from(root.querySelectorAll("form.tpg-form")))
-      inject(form);
-  }
-  const observer = new MutationObserver(() => scan());
-  observer.observe(root, { childList: true, subtree: true });
-  scan();
-  return {
-    refresh() {
-      for (const form of Array.from(root.querySelectorAll("form.tpg-form"))) {
-        if (form.querySelector("[data-lv-sections]"))
-          fill(form, false);
-        else
-          inject(form);
-      }
-    },
-    stop() {
-      stopped = true;
-      hostRef = null;
-      observer.disconnect();
-      for (const el of Array.from(root.querySelectorAll("[data-lv-sections]")))
-        el.remove();
-    }
   };
 }
 
