@@ -11,7 +11,7 @@ export const SETTINGS_FIELDS = Object.freeze({
   batchChars: { label: '한 번에 번역할 글자수', default: DEFAULT_BATCH_CHARS, min: 0 },
 });
 export interface Settings extends PromptOptions { rules?: readonly Rule[]; batchChars?: number; repairAttempts?: number }
-export type Outcome = { state: 'translated'; text: string; edited?: boolean; at?: number; refreshPending?: boolean } | { state: 'original'; reason: string } |
+export type Outcome = { state: 'translated'; text: string; edited?: boolean; at?: number; migrated?: '0.5'; refreshPending?: boolean } | { state: 'original'; reason: string } |
   { state: 'pending' | 'failed'; error?: 'reply' | 'request' | 'limit' | 'cancelled' };
 export interface RecordV1 { version: 1; source: string; signature: string; outcomes: Record<string, Outcome>; at?: number; rules?: Rule[]; properNames?: readonly string[]; targetLanguage?: string }
 export interface Completion { text: string; finishReason?: unknown; aborted?: boolean }

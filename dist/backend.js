@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v13
+// st_translator 0.6.0-v14
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -3178,6 +3178,201 @@ var init_shared = __esm(() => {
   };
 });
 
+// src/translate/chunk.ts
+function findCut(text, from, limit) {
+  const end = from + limit;
+  const span = text.slice(from, end + 1);
+  let best = -1;
+  for (const m of span.matchAll(SENTENCE_BREAK)) {
+    const at = m.index + m[0].length;
+    if (at <= limit)
+      best = Math.max(best, at);
+  }
+  const newline = span.lastIndexOf(`
+`, limit);
+  if (newline > 0)
+    best = Math.max(best, newline);
+  if (best <= 0) {
+    for (let i = Math.min(limit, span.length - 1);i > 0; i--) {
+      if (/\s/.test(span[i])) {
+        best = i;
+        break;
+      }
+    }
+  }
+  let cut = best > 0 ? from + best : end;
+  const open = text.lastIndexOf("\u27E6", cut - 1);
+  if (open >= from) {
+    const close = text.indexOf("\u27E7", open);
+    if (close >= cut)
+      cut = open > from ? open : close + 1;
+  }
+  return cut;
+}
+function cutParagraph(paragraph, limit) {
+  const pieces = [];
+  let from = 0;
+  while (paragraph.length - from > limit) {
+    const cut = findCut(paragraph, from, limit);
+    pieces.push(paragraph.slice(from, cut));
+    from = cut;
+    while (from < paragraph.length && /\s/.test(paragraph[from]))
+      from++;
+  }
+  pieces.push(paragraph.slice(from));
+  return pieces;
+}
+function splitForTranslation(text, limit = TRANSLATION_CHUNK_CHARS) {
+  const max = Math.max(1, Math.floor(limit));
+  const pieces = String(text).replace(/\r\n?/g, `
+`).split(/\n[ \t]*\n/).flatMap((paragraph) => paragraph.length > max ? cutParagraph(paragraph, max) : [paragraph]);
+  const parts = [];
+  for (const raw of pieces) {
+    const piece = raw.trim();
+    if (!piece)
+      continue;
+    const last = parts.length - 1;
+    if (last >= 0 && parts[last].length + 2 + piece.length <= max)
+      parts[last] += `
+
+${piece}`;
+    else
+      parts.push(piece);
+  }
+  return parts;
+}
+var TRANSLATION_CHUNK_CHARS = 3200, SENTENCE_BREAK;
+var init_chunk = __esm(() => {
+  SENTENCE_BREAK = /[.!?\u2026]+["'\u201D\u2019\u300D\u300F)\]]*(?=\s)|[\u3002\uFF01\uFF1F]+["'\u201D\u2019\u300D\u300F)\]]*/g;
+});
+
+// src/translate/clean-reply.ts
+function cleanReply(text) {
+  return text.replace(/^(?:\s*\[\s*(?:Text to Translate|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+/i, "").replace(/(?:\s*\[\s*(?:End Text|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+$/i, "");
+}
+
+// src/presets/catalog.ts
+var init_catalog2 = __esm(() => {
+  init_catalog();
+});
+
+// src/bundles.ts
+function effectiveGuides(store, settings) {
+  const bundle = store.userBundles.find((b) => b.id === settings.bundleId);
+  if (!bundle)
+    return { glossary: settings.glossary, freeContext: settings.freeContext, incomingVoicePrompt: settings.incomingVoicePrompt };
+  const roomTerms = new Set(parseGlossary(settings.glossary).map((p) => p.left));
+  const glossary = [
+    ...parseGlossary(bundle.glossary).filter((p) => !roomTerms.has(p.left)),
+    ...parseGlossary(settings.glossary)
+  ].map((p) => `${p.left} = ${p.right}`).join(`
+`);
+  const join = (base, room) => [base.trim(), room.trim()].filter(Boolean).join(`
+
+`);
+  return {
+    glossary,
+    freeContext: join(bundle.freeContext, settings.freeContext),
+    incomingVoicePrompt: join(bundle.incomingVoicePrompt, settings.incomingVoicePrompt)
+  };
+}
+function newBundleId(ctx) {
+  return `bundle-${newId(ctx)}`;
+}
+function saveBundle(store, value) {
+  if (!value || typeof value.name !== "string" || !value.name.trim())
+    throw new Error("\uBB36\uC74C \uC774\uB984\uC744 \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
+  const existing = store.userBundles.findIndex((b) => b.id === value.id);
+  let id = existing >= 0 ? store.userBundles[existing].id : newBundleId();
+  while (existing < 0 && store.userBundles.some((b) => b.id === id))
+    id = newBundleId();
+  const bundle = {
+    id,
+    name: value.name.trim(),
+    glossary: typeof value.glossary === "string" ? value.glossary : "",
+    freeContext: typeof value.freeContext === "string" ? value.freeContext : "",
+    incomingVoicePrompt: typeof value.incomingVoicePrompt === "string" ? value.incomingVoicePrompt : ""
+  };
+  if (existing >= 0)
+    store.userBundles[existing] = bundle;
+  else
+    store.userBundles.push(bundle);
+  return bundle;
+}
+function reapplyBundleVoice(store, tt, bundle, oldPrompt) {
+  const out = [];
+  const chats = tt.config?.chats;
+  if (!chats)
+    return out;
+  const next = bundle.incomingVoicePrompt;
+  for (const [chatId, room] of Object.entries(store.chats)) {
+    if (room.voiceFrom !== bundle.id)
+      continue;
+    const scope = chats[chatId];
+    if (!scope)
+      continue;
+    const value = typeof scope.incomingVoicePrompt === "string" ? scope.incomingVoicePrompt : "";
+    const enabled = scope.incomingVoiceEnabled === true;
+    if (next.trim()) {
+      if (!room.voiceBackupSaved) {
+        room.voiceBackupSaved = true;
+        room.voiceBackupPrompt = value;
+        room.voiceBackupEnabled = enabled;
+      } else if (value !== oldPrompt)
+        continue;
+      scope.incomingVoicePrompt = next;
+      scope.incomingVoiceEnabled = true;
+      out.push({ chatId, from: value, prompt: next, enabled: true });
+    } else if (room.voiceBackupSaved && value === oldPrompt) {
+      scope.incomingVoicePrompt = room.voiceBackupPrompt;
+      scope.incomingVoiceEnabled = room.voiceBackupEnabled;
+      out.push({ chatId, from: value, prompt: room.voiceBackupPrompt, enabled: room.voiceBackupEnabled });
+      room.voiceBackupSaved = false;
+      room.voiceBackupPrompt = "";
+      room.voiceBackupEnabled = false;
+    }
+  }
+  return out;
+}
+function applyRebases(config, rebases) {
+  const left = [];
+  for (const r of rebases) {
+    const scope = config?.chats?.[r.chatId];
+    if (!scope) {
+      left.push(r);
+      continue;
+    }
+    if (scope.incomingVoicePrompt === r.from) {
+      scope.incomingVoicePrompt = r.prompt;
+      scope.incomingVoiceEnabled = r.enabled;
+    }
+  }
+  return left;
+}
+function deleteBundle(store, id) {
+  store.userBundles = store.userBundles.filter((b) => b.id !== id);
+  for (const settings of [store.defaults, ...Object.values(store.chats)]) {
+    if (settings.bundleId === id)
+      settings.bundleId = "";
+  }
+}
+var init_bundles = () => {};
+
+// src/translate/prompt.ts
+var pure, glossarySection, escapeContextValue, LIVE_PROMPT_PRESET_IDS;
+var init_prompt2 = __esm(() => {
+  init_illustrations();
+  init_catalog2();
+  init_bundles();
+  init_shared();
+  init_assembly();
+  init_protect();
+  pure = createAssembly({ currentScope: () => ({}), storedConfig: { presets: [] }, paragraph: {} });
+  glossarySection = pure.glossarySection;
+  escapeContextValue = pure.escapeContextValue;
+  LIVE_PROMPT_PRESET_IDS = pure.LIVE_PROMPT_PRESET_IDS;
+});
+
 // src/translate/paragraphs.ts
 function splitParagraphs(text) {
   const lines = String(text).replace(/\r\n?/g, `
@@ -3220,20 +3415,409 @@ var init_paragraphs = __esm(() => {
   CLOSE = new RegExp(`<\\/(?:${BLOCK})\\s*>`, "gi");
 });
 
+// src/vendor/tt-1.8.0/helpers.ts
+var init_helpers = () => {};
+
+// src/translate/engine.ts
+function recordToText(r, currentContent) {
+  const text = restore(r.parts.map(cleanReply).filter((p) => p.trim()).join(`
+
+`), r.pieces);
+  return currentContent === undefined ? text : restoreCurrentIllustrations(text, currentContent);
+}
+function partSources(protectedText, settings) {
+  if (settings.translationUnit === "paragraph") {
+    const paragraphs = splitParagraphs(protectedText);
+    return paragraphs.length ? paragraphs : [protectedText];
+  }
+  const long = settings.longSplitChars > 0 && protectedText.length >= settings.longSplitChars;
+  return long ? splitForTranslation(protectedText, TRANSLATION_CHUNK_CHARS) : [protectedText];
+}
+var init_engine2 = __esm(() => {
+  init_illustrations();
+  init_chunk();
+  init_prompt2();
+  init_paragraphs();
+  init_protect();
+  init_helpers();
+});
+
+// src/display/paragraph-view.ts
+function sameArray(a, b) {
+  return a.length === b.length && a.every((v, i) => normalizeIllustrations(v) === normalizeIllustrations(b[i]));
+}
+function pairParagraphs(content, record, settings) {
+  if (record.unit === "paragraph") {
+    try {
+      const prot = protect(content, settings);
+      const sources = partSources(prot.text, { ...settings, translationUnit: "paragraph" });
+      if (sameArray(prot.pieces, record.pieces) && sources.length === record.total) {
+        const current = currentIllustrations(content);
+        const pairs = sources.map((s, i) => {
+          const text = cleanReply(record.parts[i] ?? "");
+          return {
+            source: restore(s, prot.pieces),
+            translation: text.trim() ? current.replace(restore(text, record.pieces)) : null
+          };
+        });
+        const rest = current.remaining();
+        const last = pairs.findLast((pair) => pair.translation !== null);
+        if (rest && last)
+          last.translation += `
+
+${rest}`;
+        return { kind: "paragraph", pairs };
+      }
+    } catch {}
+  }
+  const sources = splitParagraphs(content);
+  const translations = splitParagraphs(recordToText(record, content));
+  if (sources.length === translations.length && record.status !== "partial") {
+    return { kind: "matched", pairs: sources.map((source, i) => ({ source, translation: translations[i] })) };
+  }
+  return { kind: "whole", pairs: [{ source: content.trim(), translation: recordToText(record, content).trim() || null }] };
+}
+var init_paragraph_view = __esm(() => {
+  init_illustrations();
+  init_engine2();
+  init_paragraphs();
+  init_protect();
+});
+
+// src/adapter/contract.ts
+function handshake(version, provides = PROVIDES) {
+  return { name: CONTRACT_NAME, v: CONTRACT_VERSION, ext: SELF_ID, version, provides: [...provides] };
+}
+function classifyPeer(value) {
+  if (!value || typeof value !== "object")
+    return "none";
+  const v = value;
+  if (v.name !== CONTRACT_NAME || typeof v.v !== "number")
+    return "incompatible";
+  return v.v === CONTRACT_VERSION ? "ok" : "incompatible";
+}
+function langCode(language) {
+  const l = String(language ?? "").trim();
+  if (/^(ko|kor|korean)$/i.test(l) || /\uD55C\uAD6D|\uC870\uC120/.test(l))
+    return "ko";
+  if (/^(en|eng|english)$/i.test(l) || /\uC601\uC5B4/.test(l))
+    return "en";
+  if (/^(ja|jpn|japanese)$/i.test(l) || /\uC77C\uBCF8|\u65E5\u672C/.test(l))
+    return "ja";
+  if (/^(zh|chinese)$/i.test(l) || /\uC911\uAD6D|\u4E2D\u6587/.test(l))
+    return "zh";
+  return l.toLowerCase();
+}
+function glossaryText(raw) {
+  return parseGlossary(raw).map((p) => `${p.left} = ${p.right}`).join(`
+`);
+}
+function planGlossary(meta, text, now) {
+  const own = isObject(meta[SELF_ID]) ? meta[SELF_ID] : {};
+  const published = isObject(own.glossary) ? own.glossary : null;
+  const hash = hashText(text);
+  if (!published && !text)
+    return null;
+  if (!text && published && typeof published.text === "string" && published.text.trim())
+    return null;
+  if (published?.hash === hash)
+    return null;
+  const entry = { text, hash, at: now };
+  return { expected_metadata: meta, metadata: { ...meta, [SELF_ID]: { ...own, v: 1, glossary: entry } } };
+}
+var PEER_ID = "anon_memory_lv", SELF_ID = "st_translator", CONTRACT_NAME = "lv-tx", CONTRACT_VERSION = 1, PUB_PARAS_MAX = 400, PROVIDES, isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+var init_contract = __esm(() => {
+  PROVIDES = ["pub-translation@1", "glossary@1"];
+});
+
+// src/adapter/think-tags.ts
+function withThinkTags(raw, enabled = true) {
+  if (!enabled)
+    return String(raw ?? "");
+  return [...THINK_TAGS, String(raw ?? "").trim()].filter(Boolean).join(" ");
+}
+var THINK_TAGS, LIMIT = 500, USER_KEEP_TAGS_MAX;
+var init_think_tags = __esm(() => {
+  THINK_TAGS = ["think", "thinking", "reasoning"];
+  USER_KEEP_TAGS_MAX = LIMIT - THINK_TAGS.join(" ").length - 1;
+});
+
+// src/adapter/pub.ts
+function keptTagNames(raw, excludeThinking = true) {
+  return new Set(withThinkTags(raw, excludeThinking).split(/[\s,;]+/).map((part) => {
+    const m = /^(?:<([a-z][\w:-]*)>|([a-z][\w:-]*))$/i.exec(part);
+    return m ? (m[1] || m[2] || "").toLowerCase() : "";
+  }).filter(Boolean));
+}
+function contentUnits(content, kept = new Set) {
+  const source = String(content ?? "").replace(/\r\n?/g, `
+`).replace(/<[^>]*>/g, (tag) => {
+    const name = /^<\/?\s*([a-z][\w:-]*)/i.exec(tag)?.[1]?.toLowerCase();
+    return name && kept.has(name) ? tag : "";
+  });
+  return source.split(/\n[ \t]*\n/).map((block) => block.trim()).filter((block) => block && /\p{L}/u.test(block));
+}
+function translationText(content, record, kept = new Set) {
+  if (!isRecord(record))
+    return "";
+  const out = [];
+  const seen = new Set;
+  for (const source of contentUnits(content, kept)) {
+    const key = blockKey(source);
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    const t = record.map[key];
+    const plain = typeof t === "string" ? t.replace(/<\/?x\d+>/g, "").replace(/\u27EA\d+\u27EB/g, "").trim() : "";
+    if (plain)
+      out.push(plain);
+  }
+  return out.join(`
+
+`);
+}
+function buildPubFromTt(content, record, language, kept, now) {
+  if (!isRecord(record))
+    return null;
+  const units = contentUnits(content, kept);
+  const rows = [];
+  const seen = new Set;
+  for (const source of units) {
+    const key = blockKey(source);
+    if (seen.has(key))
+      continue;
+    seen.add(key);
+    const t = record.map[key];
+    rows.push({ key, source, translation: typeof t === "string" && t.trim() ? t : null });
+  }
+  const translated = rows.filter((r) => r.translation !== null);
+  if (!translated.length)
+    return null;
+  const pub = {
+    v: 1,
+    h: hashText(content),
+    lang: langCode(language),
+    text: rows.map((r) => r.translation ?? r.source).join(`
+
+`),
+    at: now
+  };
+  const kept400 = translated.slice(-PUB_PARAS_MAX);
+  pub.paras = Object.fromEntries(kept400.map((r) => [r.key, r.translation]));
+  const marks = kept400.filter((r) => record.edited?.[r.key]).map((r) => [r.key, 1]);
+  if (marks.length)
+    pub.edited = Object.fromEntries(marks);
+  return pub;
+}
+function convertLegacyRecord(content, legacy, settings, kept, now) {
+  if (!legacy || legacy.status !== "done" || legacy.unit !== "paragraph")
+    return null;
+  let pairing;
+  try {
+    pairing = pairParagraphs(content, legacy, settings);
+  } catch {
+    return null;
+  }
+  if (pairing.kind !== "paragraph")
+    return null;
+  const edited = new Set(legacy.edited ?? []);
+  const map = {};
+  const marks = {};
+  const units = new Set(contentUnits(content, kept).map(blockKey));
+  pairing.pairs.forEach((pair, i) => {
+    if (pair.translation === null || !pair.translation.trim())
+      return;
+    const key = blockKey(pair.source);
+    if (!units.has(key))
+      return;
+    map[key] = pair.translation.trim();
+    if (edited.has(i))
+      marks[key] = 1;
+  });
+  if (!Object.keys(map).length)
+    return null;
+  return { v: 1, map, edited: marks, view: "", at: legacy.updatedAt || now };
+}
+var isRecord = (v) => !!v && typeof v === "object" && typeof v.map === "object" && v.map !== null;
+var init_pub = __esm(() => {
+  init_paragraph_view();
+  init_contract();
+  init_think_tags();
+});
+
+// src/adapter/swipe-repair.ts
+function shiftAfterDelete(tt, deleted) {
+  if (!Number.isInteger(deleted) || deleted < 0)
+    return null;
+  let moved = false;
+  const out = {};
+  for (const [key, value] of Object.entries(tt)) {
+    const slot = slotOf(key);
+    if (slot === null || slot < deleted)
+      out[key] = value;
+    else
+      moved = true;
+  }
+  for (const [key, value] of Object.entries(tt)) {
+    const slot = slotOf(key);
+    if (slot !== null && slot > deleted)
+      out[String(slot - 1)] = value;
+  }
+  return moved ? out : null;
+}
+function reconcileTt(tt, swipes, kept = new Set) {
+  const units = swipes.map((text) => new Set(contentUnits(String(text ?? ""), kept).map(blockKey)));
+  const overlap = (record, slot) => slot < units.length ? mapKeys(record).filter((k) => units[slot].has(k)).length : 0;
+  const stale = (slot) => {
+    const keys = mapKeys(tt[String(slot)]).length;
+    return keys > 0 && overlap(tt[String(slot)], slot) === 0;
+  };
+  const intents = new Map;
+  for (const key of Object.keys(tt)) {
+    const from = slotOf(key);
+    if (from === null || !stale(from))
+      continue;
+    const keys = mapKeys(tt[key]);
+    const to = units.map((_, j) => j).filter((j) => j !== from && overlap(tt[key], j) === keys.length);
+    if (to.length !== 1)
+      continue;
+    const occupant = tt[String(to[0])];
+    if (occupant !== undefined && !stale(to[0]))
+      continue;
+    intents.set(from, to[0]);
+  }
+  const claims = [...intents.values()];
+  for (const [from, to] of [...intents])
+    if (claims.filter((c) => c === to).length > 1)
+      intents.delete(from);
+  if (!intents.size)
+    return null;
+  const targets = new Set(intents.values());
+  const out = {};
+  for (const [key, value] of Object.entries(tt)) {
+    const slot = slotOf(key);
+    if (slot === null)
+      out[key] = value;
+    else if (!intents.has(slot) && !targets.has(slot))
+      out[key] = value;
+  }
+  for (const [from, to] of intents)
+    out[String(to)] = tt[String(from)];
+  return out;
+}
+function deleteMark(deleted, swipes) {
+  return `${deleted}:${swipes.length}:${hashText(swipes.map((s) => String(s ?? "")).join("\x00"))}`;
+}
+function repairedKeys(ttKey, next, meta, view, proj, mark, now = Date.now()) {
+  const out = { [ttKey]: next };
+  const st = isObject2(meta?.[METADATA_KEY]) ? meta[METADATA_KEY] : {};
+  const merged = { v: 1, entries: {}, ...st };
+  let dirty = false;
+  if (proj) {
+    const want = proj.publish ? buildPubFromTt(view.content, next[String(view.swipeId)], proj.language, proj.kept, now) : null;
+    const have = isObject2(st.pub) ? st.pub : null;
+    if (want && have?.h !== want.h) {
+      merged.pub = want;
+      dirty = true;
+    } else if (!want && have) {
+      delete merged.pub;
+      dirty = true;
+    }
+  }
+  if (mark) {
+    const marks = Array.isArray(st.del) ? st.del.filter((m) => typeof m === "string") : [];
+    merged.del = [...marks.filter((m) => m !== mark), mark].slice(-DELETE_MARKS);
+    dirty = true;
+  }
+  if (dirty)
+    out[METADATA_KEY] = merged;
+  return out;
+}
+var isObject2 = (v) => !!v && typeof v === "object" && !Array.isArray(v), slotOf = (key) => /^(0|[1-9]\d*)$/.test(key) ? Number(key) : null, mapKeys = (record) => isObject2(record) && isObject2(record.map) ? Object.keys(record.map) : [], DELETE_MARKS = 6, ttHash = (tt) => hashText(JSON.stringify(tt)), appliedMark = (mark, result) => `${mark}|${ttHash(result)}`, deleteSeen = (meta, mark, tt) => {
+  const st = meta?.[METADATA_KEY];
+  return isObject2(st) && Array.isArray(st.del) && st.del.includes(appliedMark(mark, tt));
+};
+var init_swipe_repair = __esm(() => {
+  init_pub();
+  init_shared();
+});
+
 // src/host/migration.ts
 function hasLegacy(message) {
   const tt = message.metadata.st_translator_tt, st = message.metadata.st_translator;
   return object(tt) && Object.keys(tt).some((k) => /^\d+$/.test(k)) || object(st) && object(st.entries) && Object.keys(st.entries).length > 0;
 }
 function migrationStamp(message, settings) {
-  return rawSourceHash(JSON.stringify([
+  const inputs = [
     message.content,
     identify(message),
     message.swipeIndex,
     message.metadata.st_translator_tt,
     object(message.metadata.st_translator) ? message.metadata.st_translator.entries : null,
     planSource("", settings.rules).rules
-  ]));
+  ];
+  if (object(message.metadata.st_translator_tt))
+    inputs.push("0.5-block-key-v1", message.swipes);
+  return rawSourceHash(JSON.stringify(inputs));
+}
+function migrateTt(message, settings, tt) {
+  const swipe = message.swipeIndex ?? 0;
+  if (!Number.isSafeInteger(swipe) || swipe < 0)
+    return result("preserved", "\uD604\uC7AC \uC2A4\uC640\uC774\uD504 \uBC88\uD638\uB97C \uD655\uC778\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+  let aligned = tt;
+  let repaired = false;
+  const swipes = message.swipes;
+  if (swipes?.length) {
+    if (swipes.every((s) => typeof s === "string" && !/<[^>]*>/.test(s))) {
+      const next = reconcileTt(tt, swipes);
+      if (next) {
+        aligned = next;
+        repaired = true;
+      }
+    }
+    if (Object.keys(aligned).some((k) => /^\d+$/.test(k) && (!/^(0|[1-9]\d*)$/.test(k) || Number(k) >= swipes.length))) {
+      return result("preserved", "\uC2A4\uC640\uC774\uD504 \uC0AD\uC81C \uB4A4 \uBC88\uD638 \uBCF4\uC815\uC744 \uD655\uC815\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC61B \uAE30\uB85D\uC740 \uBCF4\uC874\uD588\uC2B5\uB2C8\uB2E4.");
+    }
+  }
+  const old = aligned[String(swipe)];
+  if (!object(old))
+    return result("preserved", "\uD604\uC7AC \uC2A4\uC640\uC774\uD504 \uBC88\uD638\uC5D0 \uB9DE\uB294 0.5.x \uAE30\uB85D\uC774 \uC5C6\uC2B5\uB2C8\uB2E4.");
+  if (old.v !== 1 || !object(old.map))
+    return result("preserved", "\uC54C \uC218 \uC5C6\uB294 0.5.x \uAE30\uB85D \uAD6C\uC870\uC785\uB2C8\uB2E4.");
+  const plan = planSource(message.content, settings.rules);
+  const record = newRecord(plan, `legacy-v05:${hashText(JSON.stringify(old))}`);
+  if (typeof old.at === "number" && Number.isFinite(old.at))
+    record.at = old.at;
+  record.targetLanguage = settings.targetLanguage;
+  for (const unit of plan.units) {
+    if (unit.kind !== "text")
+      continue;
+    const key = blockKey(unit.source);
+    if (!Object.hasOwn(old.map, key))
+      continue;
+    const text = old.map[key];
+    if (!safeTranslation(text, unit.source) || /\u27E6|\u27EA\d+\u27EB|<\/?x\d+>/i.test(text) || unit.seals?.some((seal) => !text.includes(seal.source)))
+      continue;
+    record.outcomes[unit.id] = {
+      state: "translated",
+      text,
+      migrated: "0.5",
+      ...object(old.edited) && Object.hasOwn(old.edited, key) ? { edited: true } : {},
+      ...record.at !== undefined ? { at: record.at } : {}
+    };
+  }
+  const assessment = assess(plan, record);
+  for (const id of assessment.pendingIds)
+    if (record.outcomes[id]?.state === "translated")
+      record.outcomes[id] = { state: "pending" };
+  return {
+    kind: assessment.complete ? "inherited" : "partial",
+    record,
+    reasons: [
+      `0.5 \uBB38\uB2E8 \uD0A4\uB85C ${assessment.translated}\uAC1C \uC774\uC5B4\uBC1B\uC74C, ${assessment.missing}\uAC1C \uBBF8\uBC88\uC5ED. \uC6D0\uBB38 \uC804\uCCB4 \uC77C\uCE58\uB97C \uB73B\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.`,
+      ...repaired ? ["\uC61B \uC2A4\uC640\uC774\uD504 \uBCF4\uC815 \uD568\uC218\uB97C \uC77D\uAE30 \uC804\uC6A9\uC73C\uB85C \uC801\uC6A9\uD588\uC2B5\uB2C8\uB2E4."] : []
+    ]
+  };
 }
 function migrateLegacy(message, settings) {
   const tt = message.metadata.st_translator_tt, st = message.metadata.st_translator;
@@ -3251,7 +3835,7 @@ function migrateLegacy(message, settings) {
     return result("conflict", "\uC0C8 \uAE30\uB85D \uD615\uC2DD\uC744 \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4 \uB36E\uC5B4\uC4F0\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
   }
   if (hasTt)
-    return result("preserved", "0.5.x \uAE30\uB85D\uC740 \uC815\uADDC\uD654 \uBB38\uB2E8 \uD0A4\uB9CC \uC788\uC5B4 \uC6D0\uBB38 \uC77C\uCE58\uC640 \uC2A4\uC640\uC774\uD504 \uADC0\uC18D\uC744 \uC99D\uBA85\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
+    return migrateTt(message, settings, tt);
   if (!object(st) || st.v !== 1)
     return result("preserved", "\uC54C \uC218 \uC5C6\uB294 \uC61B \uAE30\uB85D \uBC84\uC804\uC785\uB2C8\uB2E4.");
   const old = entries[rawSourceHash(message.content)];
@@ -3296,11 +3880,13 @@ function migrateLegacy(message, settings) {
   };
 }
 async function auditLegacy(port, chat, settings, uid) {
-  const report = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0 }, rows: [] };
+  const report = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, paragraph05: 0 }, rows: [] };
   for (const message of await port.recent(chat, uid)) {
     const value = migrateLegacy(message, settings);
     if (value.kind !== "none")
       report.counts[value.kind]++;
+    if (value.record && Object.values(value.record.outcomes).some((o) => o.state === "translated" && o.migrated === "0.5"))
+      report.counts.paragraph05++;
     report.rows.push({ messageId: message.id, swipeIndex: message.swipeIndex ?? 0, kind: value.kind, reasons: value.reasons });
   }
   return report;
@@ -3308,6 +3894,7 @@ async function auditLegacy(port, chat, settings, uid) {
 var object = (value) => !!value && typeof value === "object" && !Array.isArray(value), result = (kind, reason) => ({ kind, reasons: [reason] });
 var init_migration = __esm(() => {
   init_shared();
+  init_swipe_repair();
   init_paragraphs();
   init_engine();
   init_units();
@@ -4611,512 +5198,16 @@ function hostCaps(api) {
   const on = (name) => caps[name] === 1 || typeof caps[name] === "number" && caps[name] >= 1;
   return { leanMessages: on("chat-lean-messages-v1"), metadataPatch: on("chat-metadata-patch-v1"), conditionalMetadata: on("chat-conditional-metadata-v1") };
 }
-// src/display/paragraph-view.ts
-init_illustrations();
 
-// src/translate/engine.ts
-init_illustrations();
-
-// src/translate/chunk.ts
-var TRANSLATION_CHUNK_CHARS = 3200;
-var SENTENCE_BREAK = /[.!?\u2026]+["'\u201D\u2019\u300D\u300F)\]]*(?=\s)|[\u3002\uFF01\uFF1F]+["'\u201D\u2019\u300D\u300F)\]]*/g;
-function findCut(text, from, limit) {
-  const end = from + limit;
-  const span = text.slice(from, end + 1);
-  let best = -1;
-  for (const m of span.matchAll(SENTENCE_BREAK)) {
-    const at = m.index + m[0].length;
-    if (at <= limit)
-      best = Math.max(best, at);
-  }
-  const newline = span.lastIndexOf(`
-`, limit);
-  if (newline > 0)
-    best = Math.max(best, newline);
-  if (best <= 0) {
-    for (let i = Math.min(limit, span.length - 1);i > 0; i--) {
-      if (/\s/.test(span[i])) {
-        best = i;
-        break;
-      }
-    }
-  }
-  let cut = best > 0 ? from + best : end;
-  const open = text.lastIndexOf("\u27E6", cut - 1);
-  if (open >= from) {
-    const close = text.indexOf("\u27E7", open);
-    if (close >= cut)
-      cut = open > from ? open : close + 1;
-  }
-  return cut;
-}
-function cutParagraph(paragraph, limit) {
-  const pieces = [];
-  let from = 0;
-  while (paragraph.length - from > limit) {
-    const cut = findCut(paragraph, from, limit);
-    pieces.push(paragraph.slice(from, cut));
-    from = cut;
-    while (from < paragraph.length && /\s/.test(paragraph[from]))
-      from++;
-  }
-  pieces.push(paragraph.slice(from));
-  return pieces;
-}
-function splitForTranslation(text, limit = TRANSLATION_CHUNK_CHARS) {
-  const max = Math.max(1, Math.floor(limit));
-  const pieces = String(text).replace(/\r\n?/g, `
-`).split(/\n[ \t]*\n/).flatMap((paragraph) => paragraph.length > max ? cutParagraph(paragraph, max) : [paragraph]);
-  const parts = [];
-  for (const raw of pieces) {
-    const piece = raw.trim();
-    if (!piece)
-      continue;
-    const last = parts.length - 1;
-    if (last >= 0 && parts[last].length + 2 + piece.length <= max)
-      parts[last] += `
-
-${piece}`;
-    else
-      parts.push(piece);
-  }
-  return parts;
-}
-
-// src/translate/clean-reply.ts
-function cleanReply(text) {
-  return text.replace(/^(?:\s*\[\s*(?:Text to Translate|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+/i, "").replace(/(?:\s*\[\s*(?:End Text|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+$/i, "");
-}
-
-// src/translate/prompt.ts
-init_illustrations();
-
-// src/presets/catalog.ts
-init_catalog();
-
-// src/bundles.ts
-function effectiveGuides(store, settings) {
-  const bundle = store.userBundles.find((b) => b.id === settings.bundleId);
-  if (!bundle)
-    return { glossary: settings.glossary, freeContext: settings.freeContext, incomingVoicePrompt: settings.incomingVoicePrompt };
-  const roomTerms = new Set(parseGlossary(settings.glossary).map((p) => p.left));
-  const glossary = [
-    ...parseGlossary(bundle.glossary).filter((p) => !roomTerms.has(p.left)),
-    ...parseGlossary(settings.glossary)
-  ].map((p) => `${p.left} = ${p.right}`).join(`
-`);
-  const join = (base, room) => [base.trim(), room.trim()].filter(Boolean).join(`
-
-`);
-  return {
-    glossary,
-    freeContext: join(bundle.freeContext, settings.freeContext),
-    incomingVoicePrompt: join(bundle.incomingVoicePrompt, settings.incomingVoicePrompt)
-  };
-}
-function newBundleId(ctx) {
-  return `bundle-${newId(ctx)}`;
-}
-function saveBundle(store, value) {
-  if (!value || typeof value.name !== "string" || !value.name.trim())
-    throw new Error("\uBB36\uC74C \uC774\uB984\uC744 \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
-  const existing = store.userBundles.findIndex((b) => b.id === value.id);
-  let id = existing >= 0 ? store.userBundles[existing].id : newBundleId();
-  while (existing < 0 && store.userBundles.some((b) => b.id === id))
-    id = newBundleId();
-  const bundle = {
-    id,
-    name: value.name.trim(),
-    glossary: typeof value.glossary === "string" ? value.glossary : "",
-    freeContext: typeof value.freeContext === "string" ? value.freeContext : "",
-    incomingVoicePrompt: typeof value.incomingVoicePrompt === "string" ? value.incomingVoicePrompt : ""
-  };
-  if (existing >= 0)
-    store.userBundles[existing] = bundle;
-  else
-    store.userBundles.push(bundle);
-  return bundle;
-}
-function reapplyBundleVoice(store, tt, bundle, oldPrompt) {
-  const out = [];
-  const chats = tt.config?.chats;
-  if (!chats)
-    return out;
-  const next = bundle.incomingVoicePrompt;
-  for (const [chatId, room] of Object.entries(store.chats)) {
-    if (room.voiceFrom !== bundle.id)
-      continue;
-    const scope = chats[chatId];
-    if (!scope)
-      continue;
-    const value = typeof scope.incomingVoicePrompt === "string" ? scope.incomingVoicePrompt : "";
-    const enabled = scope.incomingVoiceEnabled === true;
-    if (next.trim()) {
-      if (!room.voiceBackupSaved) {
-        room.voiceBackupSaved = true;
-        room.voiceBackupPrompt = value;
-        room.voiceBackupEnabled = enabled;
-      } else if (value !== oldPrompt)
-        continue;
-      scope.incomingVoicePrompt = next;
-      scope.incomingVoiceEnabled = true;
-      out.push({ chatId, from: value, prompt: next, enabled: true });
-    } else if (room.voiceBackupSaved && value === oldPrompt) {
-      scope.incomingVoicePrompt = room.voiceBackupPrompt;
-      scope.incomingVoiceEnabled = room.voiceBackupEnabled;
-      out.push({ chatId, from: value, prompt: room.voiceBackupPrompt, enabled: room.voiceBackupEnabled });
-      room.voiceBackupSaved = false;
-      room.voiceBackupPrompt = "";
-      room.voiceBackupEnabled = false;
-    }
-  }
-  return out;
-}
-function applyRebases(config, rebases) {
-  const left = [];
-  for (const r of rebases) {
-    const scope = config?.chats?.[r.chatId];
-    if (!scope) {
-      left.push(r);
-      continue;
-    }
-    if (scope.incomingVoicePrompt === r.from) {
-      scope.incomingVoicePrompt = r.prompt;
-      scope.incomingVoiceEnabled = r.enabled;
-    }
-  }
-  return left;
-}
-function deleteBundle(store, id) {
-  store.userBundles = store.userBundles.filter((b) => b.id !== id);
-  for (const settings of [store.defaults, ...Object.values(store.chats)]) {
-    if (settings.bundleId === id)
-      settings.bundleId = "";
-  }
-}
-
-// src/translate/prompt.ts
-init_shared();
-init_assembly();
-init_protect();
-var pure = createAssembly({ currentScope: () => ({}), storedConfig: { presets: [] }, paragraph: {} });
-var glossarySection = pure.glossarySection;
-var escapeContextValue = pure.escapeContextValue;
-var LIVE_PROMPT_PRESET_IDS = pure.LIVE_PROMPT_PRESET_IDS;
-
-// src/translate/engine.ts
-init_paragraphs();
-init_protect();
-function recordToText(r, currentContent) {
-  const text = restore(r.parts.map(cleanReply).filter((p) => p.trim()).join(`
-
-`), r.pieces);
-  return currentContent === undefined ? text : restoreCurrentIllustrations(text, currentContent);
-}
-function partSources(protectedText, settings) {
-  if (settings.translationUnit === "paragraph") {
-    const paragraphs = splitParagraphs(protectedText);
-    return paragraphs.length ? paragraphs : [protectedText];
-  }
-  const long = settings.longSplitChars > 0 && protectedText.length >= settings.longSplitChars;
-  return long ? splitForTranslation(protectedText, TRANSLATION_CHUNK_CHARS) : [protectedText];
-}
-
-// src/display/paragraph-view.ts
-init_paragraphs();
-init_protect();
-function sameArray(a, b) {
-  return a.length === b.length && a.every((v, i) => normalizeIllustrations(v) === normalizeIllustrations(b[i]));
-}
-function pairParagraphs(content, record, settings) {
-  if (record.unit === "paragraph") {
-    try {
-      const prot = protect(content, settings);
-      const sources = partSources(prot.text, { ...settings, translationUnit: "paragraph" });
-      if (sameArray(prot.pieces, record.pieces) && sources.length === record.total) {
-        const current = currentIllustrations(content);
-        const pairs = sources.map((s, i) => {
-          const text = cleanReply(record.parts[i] ?? "");
-          return {
-            source: restore(s, prot.pieces),
-            translation: text.trim() ? current.replace(restore(text, record.pieces)) : null
-          };
-        });
-        const rest = current.remaining();
-        const last = pairs.findLast((pair) => pair.translation !== null);
-        if (rest && last)
-          last.translation += `
-
-${rest}`;
-        return { kind: "paragraph", pairs };
-      }
-    } catch {}
-  }
-  const sources = splitParagraphs(content);
-  const translations = splitParagraphs(recordToText(record, content));
-  if (sources.length === translations.length && record.status !== "partial") {
-    return { kind: "matched", pairs: sources.map((source, i) => ({ source, translation: translations[i] })) };
-  }
-  return { kind: "whole", pairs: [{ source: content.trim(), translation: recordToText(record, content).trim() || null }] };
-}
-
-// src/adapter/contract.ts
-var PEER_ID = "anon_memory_lv";
-var SELF_ID = "st_translator";
-var CONTRACT_NAME = "lv-tx";
-var CONTRACT_VERSION = 1;
-var PUB_PARAS_MAX = 400;
-var PROVIDES = ["pub-translation@1", "glossary@1"];
-function handshake(version, provides = PROVIDES) {
-  return { name: CONTRACT_NAME, v: CONTRACT_VERSION, ext: SELF_ID, version, provides: [...provides] };
-}
-function classifyPeer(value) {
-  if (!value || typeof value !== "object")
-    return "none";
-  const v = value;
-  if (v.name !== CONTRACT_NAME || typeof v.v !== "number")
-    return "incompatible";
-  return v.v === CONTRACT_VERSION ? "ok" : "incompatible";
-}
-function langCode(language) {
-  const l = String(language ?? "").trim();
-  if (/^(ko|kor|korean)$/i.test(l) || /\uD55C\uAD6D|\uC870\uC120/.test(l))
-    return "ko";
-  if (/^(en|eng|english)$/i.test(l) || /\uC601\uC5B4/.test(l))
-    return "en";
-  if (/^(ja|jpn|japanese)$/i.test(l) || /\uC77C\uBCF8|\u65E5\u672C/.test(l))
-    return "ja";
-  if (/^(zh|chinese)$/i.test(l) || /\uC911\uAD6D|\u4E2D\u6587/.test(l))
-    return "zh";
-  return l.toLowerCase();
-}
-function glossaryText(raw) {
-  return parseGlossary(raw).map((p) => `${p.left} = ${p.right}`).join(`
-`);
-}
-var isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
-function planGlossary(meta, text, now) {
-  const own = isObject(meta[SELF_ID]) ? meta[SELF_ID] : {};
-  const published = isObject(own.glossary) ? own.glossary : null;
-  const hash = hashText(text);
-  if (!published && !text)
-    return null;
-  if (!text && published && typeof published.text === "string" && published.text.trim())
-    return null;
-  if (published?.hash === hash)
-    return null;
-  const entry = { text, hash, at: now };
-  return { expected_metadata: meta, metadata: { ...meta, [SELF_ID]: { ...own, v: 1, glossary: entry } } };
-}
-// src/adapter/think-tags.ts
-var THINK_TAGS = ["think", "thinking", "reasoning"];
-var LIMIT = 500;
-var USER_KEEP_TAGS_MAX = LIMIT - THINK_TAGS.join(" ").length - 1;
-function withThinkTags(raw, enabled = true) {
-  if (!enabled)
-    return String(raw ?? "");
-  return [...THINK_TAGS, String(raw ?? "").trim()].filter(Boolean).join(" ");
-}
-
-// src/adapter/pub.ts
-var isRecord = (v) => !!v && typeof v === "object" && typeof v.map === "object" && v.map !== null;
-function keptTagNames(raw, excludeThinking = true) {
-  return new Set(withThinkTags(raw, excludeThinking).split(/[\s,;]+/).map((part) => {
-    const m = /^(?:<([a-z][\w:-]*)>|([a-z][\w:-]*))$/i.exec(part);
-    return m ? (m[1] || m[2] || "").toLowerCase() : "";
-  }).filter(Boolean));
-}
-function contentUnits(content, kept = new Set) {
-  const source = String(content ?? "").replace(/\r\n?/g, `
-`).replace(/<[^>]*>/g, (tag) => {
-    const name = /^<\/?\s*([a-z][\w:-]*)/i.exec(tag)?.[1]?.toLowerCase();
-    return name && kept.has(name) ? tag : "";
-  });
-  return source.split(/\n[ \t]*\n/).map((block) => block.trim()).filter((block) => block && /\p{L}/u.test(block));
-}
-function translationText(content, record, kept = new Set) {
-  if (!isRecord(record))
-    return "";
-  const out = [];
-  const seen = new Set;
-  for (const source of contentUnits(content, kept)) {
-    const key = blockKey(source);
-    if (seen.has(key))
-      continue;
-    seen.add(key);
-    const t = record.map[key];
-    const plain = typeof t === "string" ? t.replace(/<\/?x\d+>/g, "").replace(/\u27EA\d+\u27EB/g, "").trim() : "";
-    if (plain)
-      out.push(plain);
-  }
-  return out.join(`
-
-`);
-}
-function buildPubFromTt(content, record, language, kept, now) {
-  if (!isRecord(record))
-    return null;
-  const units = contentUnits(content, kept);
-  const rows = [];
-  const seen = new Set;
-  for (const source of units) {
-    const key = blockKey(source);
-    if (seen.has(key))
-      continue;
-    seen.add(key);
-    const t = record.map[key];
-    rows.push({ key, source, translation: typeof t === "string" && t.trim() ? t : null });
-  }
-  const translated = rows.filter((r) => r.translation !== null);
-  if (!translated.length)
-    return null;
-  const pub = {
-    v: 1,
-    h: hashText(content),
-    lang: langCode(language),
-    text: rows.map((r) => r.translation ?? r.source).join(`
-
-`),
-    at: now
-  };
-  const kept400 = translated.slice(-PUB_PARAS_MAX);
-  pub.paras = Object.fromEntries(kept400.map((r) => [r.key, r.translation]));
-  const marks = kept400.filter((r) => record.edited?.[r.key]).map((r) => [r.key, 1]);
-  if (marks.length)
-    pub.edited = Object.fromEntries(marks);
-  return pub;
-}
-function convertLegacyRecord(content, legacy, settings, kept, now) {
-  if (!legacy || legacy.status !== "done" || legacy.unit !== "paragraph")
-    return null;
-  let pairing;
-  try {
-    pairing = pairParagraphs(content, legacy, settings);
-  } catch {
-    return null;
-  }
-  if (pairing.kind !== "paragraph")
-    return null;
-  const edited = new Set(legacy.edited ?? []);
-  const map = {};
-  const marks = {};
-  const units = new Set(contentUnits(content, kept).map(blockKey));
-  pairing.pairs.forEach((pair, i) => {
-    if (pair.translation === null || !pair.translation.trim())
-      return;
-    const key = blockKey(pair.source);
-    if (!units.has(key))
-      return;
-    map[key] = pair.translation.trim();
-    if (edited.has(i))
-      marks[key] = 1;
-  });
-  if (!Object.keys(map).length)
-    return null;
-  return { v: 1, map, edited: marks, view: "", at: legacy.updatedAt || now };
-}
-
-// src/adapter/swipe-repair.ts
-init_shared();
-var isObject2 = (v) => !!v && typeof v === "object" && !Array.isArray(v);
-var slotOf = (key) => /^(0|[1-9]\d*)$/.test(key) ? Number(key) : null;
-function shiftAfterDelete(tt, deleted) {
-  if (!Number.isInteger(deleted) || deleted < 0)
-    return null;
-  let moved = false;
-  const out = {};
-  for (const [key, value] of Object.entries(tt)) {
-    const slot = slotOf(key);
-    if (slot === null || slot < deleted)
-      out[key] = value;
-    else
-      moved = true;
-  }
-  for (const [key, value] of Object.entries(tt)) {
-    const slot = slotOf(key);
-    if (slot !== null && slot > deleted)
-      out[String(slot - 1)] = value;
-  }
-  return moved ? out : null;
-}
-var mapKeys = (record) => isObject2(record) && isObject2(record.map) ? Object.keys(record.map) : [];
-function reconcileTt(tt, swipes, kept = new Set) {
-  const units = swipes.map((text) => new Set(contentUnits(String(text ?? ""), kept).map(blockKey)));
-  const overlap = (record, slot) => slot < units.length ? mapKeys(record).filter((k) => units[slot].has(k)).length : 0;
-  const stale = (slot) => {
-    const keys = mapKeys(tt[String(slot)]).length;
-    return keys > 0 && overlap(tt[String(slot)], slot) === 0;
-  };
-  const intents = new Map;
-  for (const key of Object.keys(tt)) {
-    const from = slotOf(key);
-    if (from === null || !stale(from))
-      continue;
-    const keys = mapKeys(tt[key]);
-    const to = units.map((_, j) => j).filter((j) => j !== from && overlap(tt[key], j) === keys.length);
-    if (to.length !== 1)
-      continue;
-    const occupant = tt[String(to[0])];
-    if (occupant !== undefined && !stale(to[0]))
-      continue;
-    intents.set(from, to[0]);
-  }
-  const claims = [...intents.values()];
-  for (const [from, to] of [...intents])
-    if (claims.filter((c) => c === to).length > 1)
-      intents.delete(from);
-  if (!intents.size)
-    return null;
-  const targets = new Set(intents.values());
-  const out = {};
-  for (const [key, value] of Object.entries(tt)) {
-    const slot = slotOf(key);
-    if (slot === null)
-      out[key] = value;
-    else if (!intents.has(slot) && !targets.has(slot))
-      out[key] = value;
-  }
-  for (const [from, to] of intents)
-    out[String(to)] = tt[String(from)];
-  return out;
-}
-function deleteMark(deleted, swipes) {
-  return `${deleted}:${swipes.length}:${hashText(swipes.map((s) => String(s ?? "")).join("\x00"))}`;
-}
-var DELETE_MARKS = 6;
-var ttHash = (tt) => hashText(JSON.stringify(tt));
-var appliedMark = (mark, result) => `${mark}|${ttHash(result)}`;
-function repairedKeys(ttKey, next, meta, view, proj, mark, now = Date.now()) {
-  const out = { [ttKey]: next };
-  const st = isObject2(meta?.[METADATA_KEY]) ? meta[METADATA_KEY] : {};
-  const merged = { v: 1, entries: {}, ...st };
-  let dirty = false;
-  if (proj) {
-    const want = proj.publish ? buildPubFromTt(view.content, next[String(view.swipeId)], proj.language, proj.kept, now) : null;
-    const have = isObject2(st.pub) ? st.pub : null;
-    if (want && have?.h !== want.h) {
-      merged.pub = want;
-      dirty = true;
-    } else if (!want && have) {
-      delete merged.pub;
-      dirty = true;
-    }
-  }
-  if (mark) {
-    const marks = Array.isArray(st.del) ? st.del.filter((m) => typeof m === "string") : [];
-    merged.del = [...marks.filter((m) => m !== mark), mark].slice(-DELETE_MARKS);
-    dirty = true;
-  }
-  if (dirty)
-    out[METADATA_KEY] = merged;
-  return out;
-}
-var deleteSeen = (meta, mark, tt) => {
-  const st = meta?.[METADATA_KEY];
-  return isObject2(st) && Array.isArray(st.del) && st.del.includes(appliedMark(mark, tt));
-};
+// src/backend.ts
+init_swipe_repair();
+init_contract();
+init_pub();
+init_bundles();
 
 // src/host-emu/backend-ops.ts
+init_swipe_repair();
+init_pub();
 init_shared();
 
 // src/message-ui.ts
@@ -5555,8 +5646,10 @@ ${req.text}` });
 }
 
 // src/adapter/migrate.ts
+init_bundles();
 init_shared();
 init_protect();
+init_contract();
 var MIGRATIONS_KEY = "lvMigrations";
 var GLOSSARY_MARK = "glossary052";
 var isObject3 = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -5754,7 +5847,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v13";
+var SELF_VERSION = "0.6.0-v14";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;

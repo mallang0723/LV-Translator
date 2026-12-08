@@ -31,8 +31,8 @@ const cases: Array<[string, () => Message, MigrationKind]> = [
   ['보호 조각 대응 불명', () => { const m = oldMessage('<think>Thought.</think>\n\nSecond.', ['⟦0⟧', '둘째.']); legacy(m).pieces = ['<think>Thought.</think>']; return m; }, 'preserved'],
   ['HTML 섬의 안쪽은 추측하지 않음', () => oldMessage('<div data-lumiverse-html-island>First.</div>\n\nSecond.'), 'partial'],
   ['think 원문 유지와 본문 승계', () => oldMessage('<think>Thought.</think>\n\nSecond.'), 'inherited'],
-  ['0.5 문단 키만으로 원문 동일성 단정 금지', () => ({ ...oldMessage(), metadata: { st_translator_tt: { 0: { v: 1, map: { [blockKey('First.')]: '첫째.', [blockKey('Second.')]: '둘째.' }, edited: {}, view: '', at: 123 } } } }), 'preserved'],
-  ['스와이프 삭제로 번호 밀림', () => ({ ...oldMessage(), metadata: { st_translator_tt: { 1: { v: 1, map: { [blockKey('First.')]: '첫째.' }, edited: {}, view: '', at: 123 } } } }), 'preserved'],
+  ['0.5 문단 키로 옛 판과 같은 이어받기', () => ({ ...oldMessage(), metadata: { st_translator_tt: { 0: { v: 1, map: { [blockKey('First.')]: '첫째.', [blockKey('Second.')]: '둘째.' }, edited: {}, view: '', at: 123 } } } }), 'inherited'],
+  ['스와이프 삭제로 번호 밀림을 읽기 전용 보정', () => ({ ...oldMessage(), metadata: { st_translator_tt: { 1: { v: 1, map: { [blockKey('First.')]: '첫째.' }, edited: {}, view: '', at: 123 } } } }), 'partial'],
 ];
 for (const [name, make, classification] of cases) test(`4단계 분류: ${name}`, () => {
   const m = make(), before = JSON.stringify(m), result = migrateLegacy(m, settings);
@@ -58,11 +58,13 @@ for (const [label, text] of [
   ['정규화 충돌', '**First.**\n\nSecond.'], ['일부 편집', 'Edited.\n\nSecond.'],
   ['생각 블록', '<think>Thought.</think>\n\nFirst.'],
   ['HTML 섬', '<div data-lumiverse-html-island>First.</div>'], ['단위 수 변경', 'First.'],
-]) test(`0.5.x 원문 증거 없는 문단 맵 보존: ${label}`, () => {
+]) test(`0.5.x 복원할 수 없는 서식 표식은 미번역: ${label}`, () => {
   const m = changed(oldMessage(), text!);
   m.metadata = { st_translator_tt: { 0: { v: 1, map: { [blockKey('First.')]: '<x0>첫째.</x0>', [blockKey('Second.')]: '둘째.⟪0⟫' }, edited: {}, view: '', at: 123 } } };
-  expect(migrateLegacy(m, settings).kind).toBe('preserved');
-  expect(migrateLegacy(m, settings).record).toBeUndefined();
+  const result = migrateLegacy(m, settings);
+  expect(result.kind).toBe('partial');
+  expect(assess(planSource(m.content), result.record).complete).toBe(false);
+  expect(assess(planSource(m.content), result.record).translated).toBe(0);
 });
 test('실패/빈 번역/새 HTML/남은 봉인 표식은 완료로 승계하지 않음', () => {
   for (const text of ['', '<script>bad()</script>', '⟦0⟧', '<x0>번역</x0>']) {
@@ -117,7 +119,7 @@ test('dry-run은 현재 방 설정 tail만 조회, 어떤 쓰기도 없음, 메�
   } } as any, { tail: 12, notify() {} });
   const result = await auditLegacy(port, 'room', settings);
   expect(reads).toEqual([['room', { tail: 12 }]]); expect(writes).toBe(0);
-  expect(result.rows).toHaveLength(12); expect(result.counts).toEqual({ inherited: 2, partial: 3, preserved: 7, conflict: 0 });
+  expect(result.rows).toHaveLength(12); expect(result.counts).toEqual({ inherited: 3, partial: 4, preserved: 5, conflict: 0, paragraph05: 2 });
   expect(result.rows.every(r => r.reasons.length > 0)).toBe(true);
   expect(JSON.stringify(rows)).toBe(before);
 });

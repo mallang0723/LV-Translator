@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v13
+// st_translator 0.6.0-v14
 
 // src/host-emu/rebuild-compare.ts
 var SYNC_SOURCE_PREF = "translation-presets-glossary-sync-source";
@@ -2644,11 +2644,115 @@ function settingsFor(store, chatId) {
 function effectiveConnectionId(store, chatId) {
   return settingsFor(store, chatId).connectionId || store.defaults.connectionId;
 }
+// src/bundles.ts
+var BUNDLE_EDIT_NOTE = "저장하면 이 묶음을 사용하는 모든 방의 다음 번역부터 반영됩니다. 단 대사 지침은 방의 「대사 지침」에 적히므로, 이미 열려 있는 화면에서는 페이지를 새로고침한 뒤의 응답 번역부터 반영됩니다.";
+function outgoingBundleBlocks(bundle) {
+  const pairs = parseGlossary(bundle.glossary);
+  return [
+    pairs.length ? `## Glossary (apply in both directions)
+${pairs.map((p) => `${p.left} = ${p.right}`).join(`
+`)}` : "",
+    bundle.freeContext.trim() ? `## Additional guidance
+${bundle.freeContext.trim()}` : ""
+  ].filter(Boolean);
+}
+function planRoomVoice(bundleId, bundles, room, voice) {
+  const known = bundles.find((b) => b.id === bundleId);
+  const target = known ? bundleId : "";
+  if (target === voice.from)
+    return { ...room, voice, restored: false, applied: false, replaced: false };
+  let { prompt, enabled } = room;
+  let restored = false;
+  if (voice.from && voice.backupSaved) {
+    prompt = voice.backupPrompt;
+    enabled = voice.backupEnabled;
+    restored = true;
+  }
+  let next = { from: target, backupSaved: false, backupPrompt: "", backupEnabled: false };
+  let applied = false;
+  let replaced = false;
+  if (known && known.incomingVoicePrompt.trim()) {
+    next = { from: target, backupSaved: true, backupPrompt: prompt, backupEnabled: enabled };
+    replaced = prompt.trim() !== "";
+    prompt = known.incomingVoicePrompt;
+    enabled = true;
+    applied = true;
+  }
+  return { prompt, enabled, voice: next, restored, applied, replaced };
+}
+// src/translate/prompt.ts
+var pure = createAssembly({ currentScope: () => ({}), storedConfig: { presets: [] }, paragraph: {} });
+var glossarySection = pure.glossarySection;
+var escapeContextValue = pure.escapeContextValue;
+var LIVE_PROMPT_PRESET_IDS = pure.LIVE_PROMPT_PRESET_IDS;
 
 // src/translate/paragraphs.ts
 var BLOCK = "div|svg|table|ul|ol|details|blockquote|figure|pre|section|article|header|footer|main|aside|nav";
 var OPEN = new RegExp(`<(?:${BLOCK})(?:\\s[^<>]*)?>`, "gi");
 var CLOSE = new RegExp(`<\\/(?:${BLOCK})\\s*>`, "gi");
+
+// src/adapter/think-tags.ts
+var THINK_TAGS = ["think", "thinking", "reasoning"];
+var LIMIT = 500;
+var USER_KEEP_TAGS_MAX = LIMIT - THINK_TAGS.join(" ").length - 1;
+function withThinkTags(raw, enabled = true) {
+  if (!enabled)
+    return String(raw ?? "");
+  return [...THINK_TAGS, String(raw ?? "").trim()].filter(Boolean).join(" ");
+}
+function thinkAwareStorage(inner) {
+  let saved = "";
+  let enabled = true;
+  let supplied = "";
+  const unprefix = (text) => {
+    const clipped = supplied.slice(0, LIMIT);
+    if (text === clipped)
+      return saved;
+    const visible = clipped.slice(THINK_TAGS.join(" ").length + 1);
+    if (saved.length > USER_KEEP_TAGS_MAX && text === visible)
+      return saved;
+    return text;
+  };
+  const seen = (r) => {
+    enabled = r?.lvExcludeThinking !== false;
+    const c = r?.config && typeof r.config === "object" ? r.config : {};
+    const raw = c.paragraph?.keepTags;
+    saved = typeof raw === "string" ? raw : "";
+    if (!enabled)
+      return r;
+    supplied = withThinkTags(saved);
+    return { ...r ?? {}, config: { ...c, paragraph: { ...c.paragraph ?? {}, keepTags: supplied } } };
+  };
+  return {
+    ...inner,
+    get: async () => seen(await inner.get()),
+    patch: async (p) => {
+      const c = p.config;
+      const out = enabled && c && typeof c === "object" && c.paragraph && typeof c.paragraph === "object" && typeof c.paragraph.keepTags === "string" ? { ...p, config: { ...c, paragraph: { ...c.paragraph, keepTags: unprefix(c.paragraph.keepTags) } } } : p;
+      return seen(await inner.patch(out));
+    }
+  };
+}
+function hideThinkInField(field, enabled = () => true) {
+  const visible = (v) => enabled() && (v === THINK_TAGS.join(" ") || v.startsWith(THINK_TAGS.join(" ") + " ")) ? v.slice(THINK_TAGS.join(" ").length).replace(/^ /, "") : v;
+  if (field.hasAttribute("data-lv-think-hidden"))
+    return;
+  field.setAttribute("data-lv-think-hidden", "");
+  const own = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  if (!own?.get || !own.set)
+    return;
+  const { get, set } = own;
+  Object.defineProperty(field, "value", {
+    configurable: true,
+    get() {
+      return get.call(this);
+    },
+    set(v) {
+      set.call(this, visible(v));
+    }
+  });
+  set.call(field, visible(get.call(field)));
+}
 
 // src/host/migration.ts
 var MIGRATION_LABELS = { inherited: "승계", partial: "부분 승계", preserved: "옛 형식 보존", conflict: "충돌", none: "옛 기록 없음" };
@@ -2810,7 +2914,7 @@ function mountRebuildForm(root, host) {
               return;
             output.replaceChildren();
             const summary = document.createElement("p");
-            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 충돌 ${report.counts.conflict}`;
+            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 충돌 ${report.counts.conflict} / 이어받음(0.5 문단 키) ${report.counts.paragraph05}`;
             output.append(summary);
             const list = document.createElement("ol");
             for (const row of report.rows) {
@@ -3048,43 +3152,6 @@ function createRenderWatch(options) {
       endedGenerations.clear();
     }
   };
-}
-
-// src/bundles.ts
-var BUNDLE_EDIT_NOTE = "저장하면 이 묶음을 사용하는 모든 방의 다음 번역부터 반영됩니다. 단 대사 지침은 방의 「대사 지침」에 적히므로, 이미 열려 있는 화면에서는 페이지를 새로고침한 뒤의 응답 번역부터 반영됩니다.";
-function outgoingBundleBlocks(bundle) {
-  const pairs = parseGlossary(bundle.glossary);
-  return [
-    pairs.length ? `## Glossary (apply in both directions)
-${pairs.map((p) => `${p.left} = ${p.right}`).join(`
-`)}` : "",
-    bundle.freeContext.trim() ? `## Additional guidance
-${bundle.freeContext.trim()}` : ""
-  ].filter(Boolean);
-}
-function planRoomVoice(bundleId, bundles, room, voice) {
-  const known = bundles.find((b) => b.id === bundleId);
-  const target = known ? bundleId : "";
-  if (target === voice.from)
-    return { ...room, voice, restored: false, applied: false, replaced: false };
-  let { prompt, enabled } = room;
-  let restored = false;
-  if (voice.from && voice.backupSaved) {
-    prompt = voice.backupPrompt;
-    enabled = voice.backupEnabled;
-    restored = true;
-  }
-  let next = { from: target, backupSaved: false, backupPrompt: "", backupEnabled: false };
-  let applied = false;
-  let replaced = false;
-  if (known && known.incomingVoicePrompt.trim()) {
-    next = { from: target, backupSaved: true, backupPrompt: prompt, backupEnabled: enabled };
-    replaced = prompt.trim() !== "";
-    prompt = known.incomingVoicePrompt;
-    enabled = true;
-    applied = true;
-  }
-  return { prompt, enabled, voice: next, restored, applied, replaced };
 }
 
 // src/connection.ts
@@ -10319,69 +10386,6 @@ The user's persona is named "\${name}". When she/her/he/him/they or similar refe
       injectPanels();
     });
 })(marinara);`;
-
-// src/adapter/think-tags.ts
-var THINK_TAGS = ["think", "thinking", "reasoning"];
-var LIMIT = 500;
-var USER_KEEP_TAGS_MAX = LIMIT - THINK_TAGS.join(" ").length - 1;
-function withThinkTags(raw, enabled = true) {
-  if (!enabled)
-    return String(raw ?? "");
-  return [...THINK_TAGS, String(raw ?? "").trim()].filter(Boolean).join(" ");
-}
-function thinkAwareStorage(inner) {
-  let saved = "";
-  let enabled = true;
-  let supplied = "";
-  const unprefix = (text) => {
-    const clipped = supplied.slice(0, LIMIT);
-    if (text === clipped)
-      return saved;
-    const visible = clipped.slice(THINK_TAGS.join(" ").length + 1);
-    if (saved.length > USER_KEEP_TAGS_MAX && text === visible)
-      return saved;
-    return text;
-  };
-  const seen = (r) => {
-    enabled = r?.lvExcludeThinking !== false;
-    const c = r?.config && typeof r.config === "object" ? r.config : {};
-    const raw = c.paragraph?.keepTags;
-    saved = typeof raw === "string" ? raw : "";
-    if (!enabled)
-      return r;
-    supplied = withThinkTags(saved);
-    return { ...r ?? {}, config: { ...c, paragraph: { ...c.paragraph ?? {}, keepTags: supplied } } };
-  };
-  return {
-    ...inner,
-    get: async () => seen(await inner.get()),
-    patch: async (p) => {
-      const c = p.config;
-      const out = enabled && c && typeof c === "object" && c.paragraph && typeof c.paragraph === "object" && typeof c.paragraph.keepTags === "string" ? { ...p, config: { ...c, paragraph: { ...c.paragraph, keepTags: unprefix(c.paragraph.keepTags) } } } : p;
-      return seen(await inner.patch(out));
-    }
-  };
-}
-function hideThinkInField(field, enabled = () => true) {
-  const visible = (v) => enabled() && (v === THINK_TAGS.join(" ") || v.startsWith(THINK_TAGS.join(" ") + " ")) ? v.slice(THINK_TAGS.join(" ").length).replace(/^ /, "") : v;
-  if (field.hasAttribute("data-lv-think-hidden"))
-    return;
-  field.setAttribute("data-lv-think-hidden", "");
-  const own = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-  if (!own?.get || !own.set)
-    return;
-  const { get, set } = own;
-  Object.defineProperty(field, "value", {
-    configurable: true,
-    get() {
-      return get.call(this);
-    },
-    set(v) {
-      set.call(this, visible(v));
-    }
-  });
-  set.call(field, visible(get.call(field)));
-}
 
 // src/host-emu/trial-action.ts
 function write(node, key, value) {
