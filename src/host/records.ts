@@ -29,7 +29,7 @@ export function recordsFrom(message: Message): Records {
     typeof e.record.signature !== 'string' || !e.record.outcomes || typeof e.record.outcomes !== 'object') ||
     (value.migrations !== undefined && (!Array.isArray(value.migrations) || value.migrations.some(m =>
       !m?.identity || typeof m.identity.hash !== 'string' || typeof m.stamp !== 'string' ||
-      !['inherited', 'partial', 'preserved', 'conflict', 'none'].includes(m.kind) || !Array.isArray(m.reasons) || m.reasons.some(r => typeof r !== 'string'))))) {
+      !['inherited', 'partial', 'preserved', 'conflict', 'migrated', 'existing', 'none'].includes(m.kind) || !Array.isArray(m.reasons) || m.reasons.some(r => typeof r !== 'string'))))) {
     throw new Error('번역 기록 형식을 확인해 주세요. 기존 기록은 보존했습니다.');
   }
   const copy = structuredClone(value);

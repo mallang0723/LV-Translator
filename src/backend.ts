@@ -138,7 +138,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.6.0-v14';
+const SELF_VERSION = '0.6.0-v15';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -755,6 +755,8 @@ function trial() {
   });
   const service = new TranslationHost(port, view => send({ type: 'rebuild_view', view }, view.userId));
   const runtime = attachRuntime(spindle, service, {
+    registerProcessor: false,
+    prepare: (chat, uid) => port.prepare(chat, uid),
     settings: trialSettings,
     requestSettings: trialRequestSettings,
     enabled: async (_chat, uid) => (await loadStore(uid)).rebuildTrial === true,
@@ -800,3 +802,9 @@ async function prepareTrial(chatId: string, uid?: string, recover = false) {
     if (latest && own.autoTranslate && own.healOffscreen) await trial().runtime.catchUp(chatId, latest.id, latest.content, uid);
   }
 }
+
+// Register before the first render/hint, while keeping OFF on its existing path.
+spindle.registerMessageContentProcessor(async ctx => {
+  if (ctx.origin !== 'render' || !ctx.messageId || ctx.isUser || !(await loadStore(ctx.userId)).rebuildTrial) return;
+  return trial().runtime.process(ctx);
+});

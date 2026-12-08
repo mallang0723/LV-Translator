@@ -73,15 +73,20 @@ export class TranslationHost {
       let records;
       try { records = recordsFrom(message); } catch { return; }
       const mark = records.migrations?.find(m => sameIdentity(m.identity, identity) && m.stamp === stamp);
-      if (mark) { this.migrationChecks.set(key, { stamp, result: mark }); return; }
+      if (mark && !(mark.kind === 'partial' && readRecord(message, identity))) { this.migrationChecks.set(key, { stamp, result: mark }); return; }
       const result = migrateLegacy(message, settings);
-      if (result.kind === 'none' || result.kind === 'conflict') { this.migrationChecks.set(key, { stamp, result }); return; }
+      if (result.kind === 'none' || result.kind === 'conflict' || result.kind === 'existing' || (result.kind === 'migrated' && !result.supplemented)) { this.migrationChecks.set(key, { stamp, result }); return; }
       const recordsStamp = JSON.stringify(message.metadata[RECORD_KEY]);
       if (!(await enabled())) return;
       const current = this.current(chat, id, uid);
       if (!current || migrationStamp(current, settings) !== stamp ||
         JSON.stringify(current.metadata[RECORD_KEY]) !== recordsStamp) return;
-      const value = result.record ? upsertRecord(current, identity, result.record) : recordsFrom(current);
+      const value = result.supplemented ? recordsFrom(current) : result.record ? upsertRecord(current, identity, result.record) : recordsFrom(current);
+      if (result.supplemented && result.record) {
+        const entry = value.entries.find(e => sameIdentity(e.identity, identity) && e.record.source === current.content);
+        if (!entry) return;
+        entry.record = result.record;
+      }
       value.migrations = [...(value.migrations ?? []).filter(m => stillExists(current, m.identity) && !sameIdentity(m.identity, identity)),
         { identity, stamp, kind: result.kind, reasons: result.reasons }];
       await this.port.writeRecordKey(chat, id, RECORD_KEY, value, uid, structuredClone(current));

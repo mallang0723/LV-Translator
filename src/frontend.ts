@@ -3,6 +3,7 @@ import { startPocketCards } from './host/pocket';
 import { draftStillCurrent } from './host/input';
 import { mountRebuildForm } from './host-emu/rebuild-form';
 import type { EngineSettings } from './host/settings';
+import { createEngineSwitchWatch } from './host/engine-switch';
 import { createRenderWatch } from './host/render-watch';
 import type { UUIDContext } from './uuid';
 // Frontend: settings tab, per-message translation controls, outgoing message translation
@@ -218,6 +219,11 @@ export function setup(ctx: SpindleFrontendContext) {
     invalidate: ctx.display?.invalidate ? vars => ctx.display?.invalidate(vars) : undefined,
     changed: () => { original.refreshMessages(); pocket?.scan(); },
   });
+  const engineSwitch = createEngineSwitchWatch({
+    prepare: room => call('rebuild.prepare', [room]),
+    invalidate: ctx.display?.invalidate ? vars => ctx.display?.invalidate(vars) : undefined,
+    notify: text => notify('info', text),
+  });
   const trialView = (id: string) => {
     const view = renderWatch.view(chatId, id);
     return view && pocket ? pocket.decorate(id, view) : view;
@@ -396,6 +402,7 @@ export function setup(ctx: SpindleFrontendContext) {
     // Before the original sees the new chat id (it reads it from here): the old chat's prompt must not stay in its fields.
     if (next !== chatId) {
       pocket?.reset();
+      engineSwitch.clear();
       renderWatch.clear();
       settingsHost.reset();
       visible.reset();
@@ -633,6 +640,7 @@ export function setup(ctx: SpindleFrontendContext) {
     const msg = raw as ToFrontend;
     switch (msg?.type) {
       case 'rebuild_view': {
+        if (msg.view.rendered) engineSwitch.rendered(msg.view.chatId, msg.view.messageId);
         if (store?.rebuildTrial && msg.view.chatId === chatId) {
           const previous = renderWatch.view(chatId, msg.view.messageId);
           renderWatch.receive(msg.view, msg.reason);
@@ -641,6 +649,7 @@ export function setup(ctx: SpindleFrontendContext) {
         return;
       }
       case 'state': {
+        const switched = store !== null && !!store.rebuildTrial !== !!msg.store.rebuildTrial;
         store = msg.store;
         trialFields = msg.trialFields;
         if (!store.rebuildTrial) renderWatch.clear();
@@ -650,7 +659,11 @@ export function setup(ctx: SpindleFrontendContext) {
         pocket?.scan();
         renderDraftButton();
         original.refreshMessages();
-        if (store.rebuildTrial && chatId) void call('rebuild.prepare', [chatId]).catch(() => {});
+        if (switched && chatId) {
+          const ids = Array.from(document.querySelectorAll('[data-message-id]'), node => node.getAttribute('data-message-id')!)
+            .filter(id => !cache.has(chatId!, id) || cache.isAssistant(chatId!, id));
+          void engineSwitch.change(store.rebuildTrial === true, chatId, ids);
+        } else if (store.rebuildTrial && chatId) void call('rebuild.prepare', [chatId]).catch(() => {});
         return;
       }
       case 'msg_event': {
@@ -684,6 +697,7 @@ export function setup(ctx: SpindleFrontendContext) {
     visible.destroy();
     pocket?.stop();
     renderWatch.clear();
+    engineSwitch.clear();
     original.stop();
     offEvents.forEach((off) => off());
     for (const held of heldEnds.values()) held.abort.abort();

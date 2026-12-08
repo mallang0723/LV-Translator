@@ -47,10 +47,10 @@ for (const [name, make, classification] of cases) test(`4단계 분류: ${name}`
     if (a.complete) expect(display.assessment.total).toBe(display.assessment.translated + display.assessment.intentional);
   } else expect(result.kind).toBe('preserved');
 });
-test('새 기록은 충돌 우선, 공개본은 이전 원본으로 사용하지 않음', () => {
+test('이어받은 새 기록은 출처로 분류, 공개본은 이전 원본으로 사용하지 않음', () => {
   const m = oldMessage(), record = migrateLegacy(m, settings).record!;
   m.metadata[RECORD_KEY] = { version: 1, entries: [{ identity: identify(m), record }] };
-  expect(migrateLegacy(m, settings).kind).toBe('conflict');
+  expect(migrateLegacy(m, settings).kind).toBe('migrated');
   expect(migrateLegacy({ ...m, metadata: { st_translator: { pub: { text: '공개본' } } } }, settings).kind).toBe('none');
 });
 for (const [label, text] of [
@@ -119,7 +119,7 @@ test('dry-run은 현재 방 설정 tail만 조회, 어떤 쓰기도 없음, 메�
   } } as any, { tail: 12, notify() {} });
   const result = await auditLegacy(port, 'room', settings);
   expect(reads).toEqual([['room', { tail: 12 }]]); expect(writes).toBe(0);
-  expect(result.rows).toHaveLength(12); expect(result.counts).toEqual({ inherited: 3, partial: 4, preserved: 5, conflict: 0, paragraph05: 2 });
+  expect(result.rows).toHaveLength(12); expect(result.counts).toEqual({ inherited: 3, partial: 4, preserved: 5, conflict: 0, migrated: 0, existing: 0, paragraph05: 2 });
   expect(result.rows.every(r => r.reasons.length > 0)).toBe(true);
   expect(JSON.stringify(rows)).toBe(before);
 });

@@ -1,15 +1,16 @@
 import { rawSourceHash } from '../shared';
 import { blockKey, hashText } from '../adapter/keys';
 import { reconcileTt } from '../adapter/swipe-repair';
+import { legacyInline, restoreLegacyInline, splitLegacyCodeParagraph } from './legacy-inline';
 import { splitParagraphs } from '../translate/paragraphs';
 import { assess, newRecord, safeTranslation, type RecordV1, type Settings } from '../core/engine';
 import { planSource } from '../core/units';
-import { identify, readRecord, type Identity, type Message } from './records';
+import { identify, readRecord, RECORD_KEY, type Identity, type Message } from './records';
 
-export type MigrationKind = 'inherited' | 'partial' | 'preserved' | 'conflict' | 'none';
-export interface MigrationResult { kind: MigrationKind; reasons: string[]; record?: RecordV1 }
+export type MigrationKind = 'inherited' | 'partial' | 'preserved' | 'conflict' | 'migrated' | 'existing' | 'none';
+export interface MigrationResult { kind: MigrationKind; reasons: string[]; record?: RecordV1; supplemented?: boolean }
 export interface MigrationMark { identity: Identity; stamp: string; kind: MigrationKind; reasons: string[] }
-export const MIGRATION_LABELS = { inherited: '승계', partial: '부분 승계', preserved: '옛 형식 보존', conflict: '충돌', none: '옛 기록 없음' };
+export const MIGRATION_LABELS = { inherited: '승계', partial: '부분 승계', preserved: '옛 형식 보존', conflict: '충돌', existing: '새 기록 있음(충돌 없음)', migrated: '이어받음 완료(새 기록 있음, 출처: 옛 기록)', none: '옛 기록 없음' };
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const result = (kind: MigrationKind, reason: string): MigrationResult => ({ kind, reasons: [reason] });
 export function hasLegacy(message: Message): boolean {
@@ -53,16 +54,43 @@ function migrateTt(message: Message, settings: Settings, tt: Record<string, any>
   record.targetLanguage = settings.targetLanguage;
   for (const unit of plan.units) {
     if (unit.kind !== 'text') continue;
-    const key = blockKey(unit.source);
+    const ledger = legacyInline(unit.source);
+    const visibleKey = ledger && blockKey(ledger.visible);
+    const key = visibleKey && Object.hasOwn(old.map, visibleKey) ? visibleKey : blockKey(unit.source);
     if (!Object.hasOwn(old.map, key)) continue;
-    const text = old.map[key];
-    // A DOM wrapper/atom ledger cannot be inferred from source spans. Keep those
-    // units pending rather than stripping marks or silently losing protected syntax.
+    const raw = old.map[key];
+    const marked = typeof raw === 'string' && /<\/?x|[⟪⟫]/i.test(raw);
+    if (marked && key !== visibleKey) continue;
+    const text = marked ? ledger && restoreLegacyInline(ledger, raw) : raw;
     if (!safeTranslation(text, unit.source) || /⟦|⟪\d+⟫|<\/?x\d+>/i.test(text) ||
       unit.seals?.some(seal => !text.includes(seal.source))) continue;
     record.outcomes[unit.id] = { state: 'translated', text, migrated: '0.5',
       ...(object(old.edited) && Object.hasOwn(old.edited, key) ? { edited: true } : {}),
       ...(record.at !== undefined ? { at: record.at } : {}) };
+  }
+  // HTML <code> is protected as its own unit by the existing planner. Restore
+  // the old paragraph first, then split only at exact preserved code atoms.
+  let cursor = 0;
+  for (const source of splitParagraphs(message.content)) {
+    const start = message.content.indexOf(source, cursor); if (start < 0) continue;
+    cursor = start + source.length;
+    const units = plan.units.filter(u => u.start >= start && u.end <= cursor);
+    if (!units.some(u => u.reason === 'tag:code+html') || units.map(u => u.source).join('') !== source) continue;
+    const ledger = legacyInline(source); if (!ledger) continue;
+    const key = blockKey(ledger.visible), raw = old.map[key];
+    if (typeof raw !== 'string') continue;
+    const restored = restoreLegacyInline(ledger, raw);
+    if (!restored || !safeTranslation(restored, source)) continue;
+    const parts = splitLegacyCodeParagraph(units, restored);
+    if (!parts || [...parts].some(([id, text]) => {
+      const unit = units.find(u => u.id === id)!;
+      return !safeTranslation(text, unit.source) || unit.seals?.some(seal => !text.includes(seal.source));
+    })) continue;
+    for (const [id, text] of parts) if (record.outcomes[id]?.state === 'pending') record.outcomes[id] = {
+      state: 'translated', text, migrated: '0.5',
+      ...(object(old.edited) && Object.hasOwn(old.edited, key) ? { edited: true } : {}),
+      ...(record.at !== undefined ? { at: record.at } : {}),
+    };
   }
   const assessment = assess(plan, record);
   for (const id of assessment.pendingIds) if (record.outcomes[id]?.state === 'translated') record.outcomes[id] = { state: 'pending' };
@@ -79,8 +107,40 @@ export function migrateLegacy(message: Message, settings: Settings): MigrationRe
   const identity = identify(message);
   if (!identity || (message.swipes?.length && message.swipes[message.swipeIndex ?? 0] !== message.content)) return result('preserved', '현재 스와이프 원문을 확정할 수 없습니다.');
   try {
-    if (readRecord(message, identity)) return result('conflict', '현재 스와이프에 적용되는 새 기록을 우선합니다.');
-  } catch { return result('conflict', '새 기록 형식을 확인할 수 없어 덮어쓰지 않습니다.'); }
+    const existing = readRecord(message, identity);
+    if (existing) {
+      const translated = Object.values(existing.outcomes).filter(o => o.state === 'translated');
+      if (translated.length ? translated.every(o => o.migrated) : existing.signature.startsWith('legacy-v0')) {
+        // v14 may already have adopted plain units while leaving wrappers pending.
+        // Fill only those pending slots, never an independent/edited translation.
+        let added = 0;
+        if (hasTt && existing.source === message.content && existing.signature.startsWith('legacy-v05:')) {
+          const candidate = migrateTt(message, settings, tt).record;
+          for (const [id, outcome] of Object.entries(candidate?.outcomes ?? {})) {
+            if (existing.outcomes[id]?.state === 'pending' && outcome.state === 'translated') {
+              existing.outcomes[id] = outcome; added++;
+            }
+          }
+        }
+        const a = assess(planSource(message.content, settings.rules), existing);
+        return { kind: 'migrated', record: existing, ...(added ? { supplemented: true } : {}),
+          reasons: [`새 기록의 출처가 옛 기록입니다. ${a.translated}개 이어받음, ${a.missing}개 미번역.`,
+            ...(added ? [`이전 판에서 미번역으로 남긴 ${added}개 문단을 추가로 복원할 수 있습니다.`] : [])] };
+      }
+      const old = migrateLegacy({ ...message, metadata: { ...message.metadata, [RECORD_KEY]: undefined } }, settings).record;
+      let compared = 0;
+      for (const [id, outcome] of Object.entries(existing.outcomes)) {
+        const previous = old?.outcomes[id];
+        if (outcome.state !== 'translated' || previous?.state !== 'translated') continue;
+        compared++;
+        if (outcome.text !== previous.text) return result('conflict', '옛 번역과 다른 내용으로 별도로 만든 새 기록을 우선합니다.');
+      }
+      if (translated.some(o => o.migrated)) return { kind: 'migrated', record: existing,
+        reasons: ['옛 기록에서 이어받은 문단과 새로 보충한 문단이 함께 있습니다. 대응하는 번역 사이에 내용 충돌은 없습니다.'] };
+      return result('existing', compared ? '대응하는 옛 번역과 새 번역의 내용이 같습니다. 출처 표시는 없어 이어받음 완료로 세지 않습니다.' :
+        '비교할 수 있는 옛 번역 문단이 없어 충돌로 단정하지 않습니다. 새 기록을 유지합니다.');
+    }
+  } catch { return result('preserved', '새 기록 형식을 확인할 수 없어 덮어쓰지 않습니다.'); }
   if (hasTt) return migrateTt(message, settings, tt);
   if (!object(st) || st.v !== 1) return result('preserved', '알 수 없는 옛 기록 버전입니다.');
   // 0.4.x stores FNV-1a + source length. Require the unnormalized full-source key;
@@ -105,7 +165,7 @@ export function migrateLegacy(message: Message, settings: Settings): MigrationRe
     const unit = plan.units.find(u => u.kind === 'text' && u.start === start && u.end === cursor && !u.seals?.length);
     const text = old.parts[index];
     if (!unit || index === old.truncatedPart || !safeTranslation(text, source) || /⟦|⟪\d+⟫|<\/?x\d+>/i.test(text)) continue;
-    record.outcomes[unit.id] = { state: 'translated', text,
+    record.outcomes[unit.id] = { state: 'translated', text, migrated: '0.4',
       ...(Array.isArray(old.edited) && old.edited.includes(index) ? { edited: true } : {}),
       ...(record.at !== undefined ? { at: record.at } : {}) };
   }
@@ -117,13 +177,13 @@ export function migrateLegacy(message: Message, settings: Settings): MigrationRe
     reasons: [`원문 전체 해시·길이와 정확한 문단 범위를 대조했습니다. ${assessment.translated}개 승계, ${assessment.missing}개 미번역.`] };
 }
 export interface MigrationReport {
-  /** paragraph05 is a subset of inherited + partial: messages with at least one adopted TT unit. */
+  /** paragraph05 is a subset of inherited + partial + migrated: messages with at least one adopted TT unit. */
   counts: Record<Exclude<MigrationKind, 'none'> | 'paragraph05', number>;
   rows: Array<{ messageId: string; swipeIndex: number; kind: MigrationKind; reasons: string[] }>;
 }
 /** This port only exposes a bounded fresh read. No cache preparation, writes or model calls. */
 export async function auditLegacy(port: { recent(chat: string, uid?: string): Promise<Message[]> }, chat: string, settings: Settings, uid?: string): Promise<MigrationReport> {
-  const report: MigrationReport = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, paragraph05: 0 }, rows: [] };
+  const report: MigrationReport = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, migrated: 0, existing: 0, paragraph05: 0 }, rows: [] };
   for (const message of await port.recent(chat, uid)) {
     const value = migrateLegacy(message, settings);
     if (value.kind !== 'none') report.counts[value.kind]++;

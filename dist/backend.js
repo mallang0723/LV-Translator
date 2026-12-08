@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v14
+// st_translator 0.6.0-v15
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -1747,7 +1747,7 @@ function recordsFrom(message) {
   const value = message.metadata[RECORD_KEY];
   if (!value)
     return { version: 1, entries: [] };
-  if (value.version !== 1 || !Array.isArray(value.entries) || value.entries.some((e) => !e?.identity || !e.record || e.record.version !== 1 || typeof e.record.source !== "string" || typeof e.record.signature !== "string" || !e.record.outcomes || typeof e.record.outcomes !== "object") || value.migrations !== undefined && (!Array.isArray(value.migrations) || value.migrations.some((m) => !m?.identity || typeof m.identity.hash !== "string" || typeof m.stamp !== "string" || !["inherited", "partial", "preserved", "conflict", "none"].includes(m.kind) || !Array.isArray(m.reasons) || m.reasons.some((r) => typeof r !== "string")))) {
+  if (value.version !== 1 || !Array.isArray(value.entries) || value.entries.some((e) => !e?.identity || !e.record || e.record.version !== 1 || typeof e.record.source !== "string" || typeof e.record.signature !== "string" || !e.record.outcomes || typeof e.record.outcomes !== "object") || value.migrations !== undefined && (!Array.isArray(value.migrations) || value.migrations.some((m) => !m?.identity || typeof m.identity.hash !== "string" || typeof m.stamp !== "string" || !["inherited", "partial", "preserved", "conflict", "migrated", "existing", "none"].includes(m.kind) || !Array.isArray(m.reasons) || m.reasons.some((r) => typeof r !== "string")))) {
     throw new Error("\uBC88\uC5ED \uAE30\uB85D \uD615\uC2DD\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694. \uAE30\uC874 \uAE30\uB85D\uC740 \uBCF4\uC874\uD588\uC2B5\uB2C8\uB2E4.");
   }
   const copy = structuredClone(value);
@@ -3742,6 +3742,176 @@ var init_swipe_repair = __esm(() => {
   init_shared();
 });
 
+// src/host/legacy-inline.ts
+function legacyInline(source) {
+  const wrappers = [], atoms = [], stack = [];
+  let serialized = "", visible = "", at = 0;
+  const append = (text) => {
+    serialized += text;
+    visible += text;
+  };
+  const open = (tag, before, after, delimiter) => {
+    const index = wrappers.push({ tag, open: before, close: after });
+    stack.push({ tag, delimiter, index });
+    serialized += `<x${index}>`;
+  };
+  const close = () => {
+    serialized += `</x${stack.pop().index}>`;
+  };
+  while (at < source.length) {
+    const rest = source.slice(at), ch = source[at];
+    if (/^(?:&(?:#\w+|\w+);|\\|\{\{|https?:\/\/|!\[)/i.test(rest))
+      return;
+    if (ch === "`") {
+      const delimiter = /^`+/.exec(rest)[0];
+      const end = source.indexOf(delimiter, at + delimiter.length);
+      if (end < 0 || source[end + delimiter.length] === "`")
+        return;
+      const raw = source.slice(at, end + delimiter.length), inner = raw.slice(delimiter.length, -delimiter.length);
+      if (!inner || /[\r\n`]/.test(inner))
+        return;
+      serialized += `\u27EA${atoms.push(raw)}\u27EB`;
+      visible += /^ .* $/.test(inner) && /[^ ]/.test(inner) ? inner.slice(1, -1) : inner;
+      at += raw.length;
+      continue;
+    }
+    if (ch === "[") {
+      const match = /^\[([^\[\]\r\n]+)\](\([^\s()]+(?:[ \t]+"[^"\r\n]*")?\))/.exec(rest);
+      if (!match)
+        return;
+      const inner = legacyInline(match[1]);
+      if (!inner || inner.wrappers.some((w) => w.tag === "a"))
+        return;
+      const index = wrappers.push({ tag: "a", open: "[", close: `]${match[2]}` });
+      const offset = wrappers.length, atomOffset = atoms.length;
+      serialized += `<x${index}>` + inner.serialized.replace(/<(\/?)x(\d+)>|\u27EA(\d+)\u27EB/g, (_m, slash, n, atom) => atom ? `\u27EA${Number(atom) + atomOffset}\u27EB` : `<${slash}x${Number(n) + offset}>`) + `</x${index}>`;
+      wrappers.push(...inner.wrappers);
+      atoms.push(...inner.atoms);
+      visible += inner.visible;
+      at += match[0].length;
+      continue;
+    }
+    if (ch === "<") {
+      const match = /^<(\/?)([a-z][\w-]*)(\s+(?:[^<>"']|"[^"<>]*"|'[^'<>]*')*)?>/i.exec(rest);
+      if (!match)
+        return;
+      const tag = match[2].toLowerCase(), closing = !!match[1];
+      if (WRAPPERS.has(tag)) {
+        if (closing) {
+          if (match[3] || stack.at(-1)?.delimiter !== `html:${tag}`)
+            return;
+          wrappers[stack.at(-1).index - 1].close = match[0];
+          close();
+        } else {
+          if (/\/\s*>$/.test(match[0]) || /\btranslate\s*=\s*(?:"no"|'no'|no)(?=\s|>)/i.test(match[0]) || /\bdata-ptx-kept\b|\bptx-(?:pill|bar)\b/.test(match[0]))
+            return;
+          if (tag === "a" && stack.some((f) => f.tag === "a"))
+            return;
+          open(tag, match[0], "", `html:${tag}`);
+        }
+        at += match[0].length;
+        continue;
+      }
+      if (!closing && ["code", "kbd", "samp", "var"].includes(tag)) {
+        const end = new RegExp(`^([\\s\\S]*?)(</${tag}>)`, "i").exec(rest.slice(match[0].length));
+        if (!end || /[<&\r\n]/.test(end[1]))
+          return;
+        const raw = match[0] + end[0];
+        serialized += `\u27EA${atoms.push(raw)}\u27EB`;
+        visible += end[1];
+        at += raw.length;
+        continue;
+      }
+      return;
+    }
+    if (ch === "*" || ch === "_") {
+      let run = new RegExp(`^\\${ch}+`).exec(rest)[0];
+      if (run.length > 3)
+        return;
+      const before = source[at - 1], after = source[at + run.length];
+      const word = (s) => !!s && /[\p{L}\p{N}]/u.test(s);
+      const left = !!after && !/\s/.test(after) && !word(before);
+      const right = !!before && !/\s/.test(before) && !word(after);
+      const length = run.length;
+      if (right && stack.at(-1)?.delimiter.startsWith(ch)) {
+        while (run.length && stack.at(-1)?.delimiter.startsWith(ch)) {
+          const delimiter = stack.at(-1).delimiter;
+          if (delimiter.length > run.length)
+            return;
+          run = run.slice(delimiter.length);
+          close();
+        }
+        if (run.length)
+          return;
+      } else if (left && !right) {
+        if (run.length === 3) {
+          open("em", ch, ch, ch);
+          open("strong", ch + ch, ch + ch, ch + ch);
+        } else
+          open(run.length === 2 ? "strong" : "em", run, run, run);
+      } else
+        return;
+      at += length;
+      continue;
+    }
+    if (ch === "]" || ch === ">" || ch === "~" || /[\u27EA\u27EB\u27E6\u27E7]/.test(ch))
+      return;
+    append(ch);
+    at++;
+  }
+  if (stack.length)
+    return;
+  return { serialized, visible, wrappers, atoms };
+}
+function restoreLegacyInline(ledger, text) {
+  const marker = /<\/?x\d+>|\u27EA\d+\u27EB/g;
+  if (JSON.stringify(text.match(marker) ?? []) !== JSON.stringify(ledger.serialized.match(marker) ?? []))
+    return;
+  if (/\u27E6|\u27E7/.test(text) || /<\/?x|[\u27EA\u27EB]/i.test(text.replace(marker, "")))
+    return;
+  const restored = text.replace(/<(\/?)x(\d+)>|\u27EA(\d+)\u27EB/g, (_m, slash, n, atom) => atom ? ledger.atoms[Number(atom) - 1] : ledger.wrappers[Number(n) - 1][slash ? "close" : "open"]);
+  const check = legacyInline(restored);
+  if (!check || JSON.stringify(check.wrappers) !== JSON.stringify(ledger.wrappers) || JSON.stringify(check.atoms) !== JSON.stringify(ledger.atoms) || JSON.stringify(check.serialized.match(marker) ?? []) !== JSON.stringify(ledger.serialized.match(marker) ?? []))
+    return;
+  return restored;
+}
+function splitLegacyCodeParagraph(units, text) {
+  const atoms = units.filter((u) => u.kind === "original" && u.reason !== "whitespace");
+  if (!atoms.length || atoms.some((u) => u.reason !== "tag:code+html" || !/^<code(?:\s|>)/i.test(u.source) || /[\r\n]/.test(u.source)))
+    return;
+  for (const raw of new Set(atoms.map((u) => u.source))) {
+    if (text.split(raw).length - 1 !== atoms.filter((u) => u.source === raw).length)
+      return;
+  }
+  const result = new Map;
+  let cursor = 0, index = 0;
+  const segment = (rows, value) => {
+    const targets = rows.filter((u) => u.kind === "text");
+    if (!targets.length)
+      return value === rows.map((u) => u.source).join("");
+    if (targets.length !== 1)
+      return false;
+    const target = targets[0], position = rows.indexOf(target);
+    const before = rows.slice(0, position).map((u) => u.source).join(""), after = rows.slice(position + 1).map((u) => u.source).join("");
+    if (!value.startsWith(before) || !value.endsWith(after) || value.length < before.length + after.length)
+      return false;
+    result.set(target.id, value.slice(before.length, after ? -after.length : undefined));
+    return true;
+  };
+  for (const atom of atoms) {
+    const next = text.indexOf(atom.source, cursor), atomIndex = units.indexOf(atom);
+    if (next < 0 || !segment(units.slice(index, atomIndex), text.slice(cursor, next)))
+      return;
+    cursor = next + atom.source.length;
+    index = atomIndex + 1;
+  }
+  return segment(units.slice(index), text.slice(cursor)) ? result : undefined;
+}
+var WRAPPERS;
+var init_legacy_inline = __esm(() => {
+  WRAPPERS = new Set("strong b em i u s del ins span font mark a small big sub sup q abbr cite".split(" "));
+});
+
 // src/host/migration.ts
 function hasLegacy(message) {
   const tt = message.metadata.st_translator_tt, st = message.metadata.st_translator;
@@ -3792,10 +3962,16 @@ function migrateTt(message, settings, tt) {
   for (const unit of plan.units) {
     if (unit.kind !== "text")
       continue;
-    const key = blockKey(unit.source);
+    const ledger = legacyInline(unit.source);
+    const visibleKey = ledger && blockKey(ledger.visible);
+    const key = visibleKey && Object.hasOwn(old.map, visibleKey) ? visibleKey : blockKey(unit.source);
     if (!Object.hasOwn(old.map, key))
       continue;
-    const text = old.map[key];
+    const raw = old.map[key];
+    const marked = typeof raw === "string" && /<\/?x|[\u27EA\u27EB]/i.test(raw);
+    if (marked && key !== visibleKey)
+      continue;
+    const text = marked ? ledger && restoreLegacyInline(ledger, raw) : raw;
     if (!safeTranslation(text, unit.source) || /\u27E6|\u27EA\d+\u27EB|<\/?x\d+>/i.test(text) || unit.seals?.some((seal) => !text.includes(seal.source)))
       continue;
     record.outcomes[unit.id] = {
@@ -3805,6 +3981,40 @@ function migrateTt(message, settings, tt) {
       ...object(old.edited) && Object.hasOwn(old.edited, key) ? { edited: true } : {},
       ...record.at !== undefined ? { at: record.at } : {}
     };
+  }
+  let cursor = 0;
+  for (const source of splitParagraphs(message.content)) {
+    const start = message.content.indexOf(source, cursor);
+    if (start < 0)
+      continue;
+    cursor = start + source.length;
+    const units = plan.units.filter((u) => u.start >= start && u.end <= cursor);
+    if (!units.some((u) => u.reason === "tag:code+html") || units.map((u) => u.source).join("") !== source)
+      continue;
+    const ledger = legacyInline(source);
+    if (!ledger)
+      continue;
+    const key = blockKey(ledger.visible), raw = old.map[key];
+    if (typeof raw !== "string")
+      continue;
+    const restored = restoreLegacyInline(ledger, raw);
+    if (!restored || !safeTranslation(restored, source))
+      continue;
+    const parts = splitLegacyCodeParagraph(units, restored);
+    if (!parts || [...parts].some(([id, text]) => {
+      const unit = units.find((u) => u.id === id);
+      return !safeTranslation(text, unit.source) || unit.seals?.some((seal) => !text.includes(seal.source));
+    }))
+      continue;
+    for (const [id, text] of parts)
+      if (record.outcomes[id]?.state === "pending")
+        record.outcomes[id] = {
+          state: "translated",
+          text,
+          migrated: "0.5",
+          ...object(old.edited) && Object.hasOwn(old.edited, key) ? { edited: true } : {},
+          ...record.at !== undefined ? { at: record.at } : {}
+        };
   }
   const assessment = assess(plan, record);
   for (const id of assessment.pendingIds)
@@ -3829,10 +4039,51 @@ function migrateLegacy(message, settings) {
   if (!identity || message.swipes?.length && message.swipes[message.swipeIndex ?? 0] !== message.content)
     return result("preserved", "\uD604\uC7AC \uC2A4\uC640\uC774\uD504 \uC6D0\uBB38\uC744 \uD655\uC815\uD560 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.");
   try {
-    if (readRecord(message, identity))
-      return result("conflict", "\uD604\uC7AC \uC2A4\uC640\uC774\uD504\uC5D0 \uC801\uC6A9\uB418\uB294 \uC0C8 \uAE30\uB85D\uC744 \uC6B0\uC120\uD569\uB2C8\uB2E4.");
+    const existing = readRecord(message, identity);
+    if (existing) {
+      const translated = Object.values(existing.outcomes).filter((o) => o.state === "translated");
+      if (translated.length ? translated.every((o) => o.migrated) : existing.signature.startsWith("legacy-v0")) {
+        let added = 0;
+        if (hasTt && existing.source === message.content && existing.signature.startsWith("legacy-v05:")) {
+          const candidate = migrateTt(message, settings, tt).record;
+          for (const [id, outcome] of Object.entries(candidate?.outcomes ?? {})) {
+            if (existing.outcomes[id]?.state === "pending" && outcome.state === "translated") {
+              existing.outcomes[id] = outcome;
+              added++;
+            }
+          }
+        }
+        const a = assess(planSource(message.content, settings.rules), existing);
+        return {
+          kind: "migrated",
+          record: existing,
+          ...added ? { supplemented: true } : {},
+          reasons: [
+            `\uC0C8 \uAE30\uB85D\uC758 \uCD9C\uCC98\uAC00 \uC61B \uAE30\uB85D\uC785\uB2C8\uB2E4. ${a.translated}\uAC1C \uC774\uC5B4\uBC1B\uC74C, ${a.missing}\uAC1C \uBBF8\uBC88\uC5ED.`,
+            ...added ? [`\uC774\uC804 \uD310\uC5D0\uC11C \uBBF8\uBC88\uC5ED\uC73C\uB85C \uB0A8\uAE34 ${added}\uAC1C \uBB38\uB2E8\uC744 \uCD94\uAC00\uB85C \uBCF5\uC6D0\uD560 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`] : []
+          ]
+        };
+      }
+      const old = migrateLegacy({ ...message, metadata: { ...message.metadata, [RECORD_KEY]: undefined } }, settings).record;
+      let compared = 0;
+      for (const [id, outcome] of Object.entries(existing.outcomes)) {
+        const previous = old?.outcomes[id];
+        if (outcome.state !== "translated" || previous?.state !== "translated")
+          continue;
+        compared++;
+        if (outcome.text !== previous.text)
+          return result("conflict", "\uC61B \uBC88\uC5ED\uACFC \uB2E4\uB978 \uB0B4\uC6A9\uC73C\uB85C \uBCC4\uB3C4\uB85C \uB9CC\uB4E0 \uC0C8 \uAE30\uB85D\uC744 \uC6B0\uC120\uD569\uB2C8\uB2E4.");
+      }
+      if (translated.some((o) => o.migrated))
+        return {
+          kind: "migrated",
+          record: existing,
+          reasons: ["\uC61B \uAE30\uB85D\uC5D0\uC11C \uC774\uC5B4\uBC1B\uC740 \uBB38\uB2E8\uACFC \uC0C8\uB85C \uBCF4\uCDA9\uD55C \uBB38\uB2E8\uC774 \uD568\uAED8 \uC788\uC2B5\uB2C8\uB2E4. \uB300\uC751\uD558\uB294 \uBC88\uC5ED \uC0AC\uC774\uC5D0 \uB0B4\uC6A9 \uCDA9\uB3CC\uC740 \uC5C6\uC2B5\uB2C8\uB2E4."]
+        };
+      return result("existing", compared ? "\uB300\uC751\uD558\uB294 \uC61B \uBC88\uC5ED\uACFC \uC0C8 \uBC88\uC5ED\uC758 \uB0B4\uC6A9\uC774 \uAC19\uC2B5\uB2C8\uB2E4. \uCD9C\uCC98 \uD45C\uC2DC\uB294 \uC5C6\uC5B4 \uC774\uC5B4\uBC1B\uC74C \uC644\uB8CC\uB85C \uC138\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4." : "\uBE44\uAD50\uD560 \uC218 \uC788\uB294 \uC61B \uBC88\uC5ED \uBB38\uB2E8\uC774 \uC5C6\uC5B4 \uCDA9\uB3CC\uB85C \uB2E8\uC815\uD558\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4. \uC0C8 \uAE30\uB85D\uC744 \uC720\uC9C0\uD569\uB2C8\uB2E4.");
+    }
   } catch {
-    return result("conflict", "\uC0C8 \uAE30\uB85D \uD615\uC2DD\uC744 \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4 \uB36E\uC5B4\uC4F0\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
+    return result("preserved", "\uC0C8 \uAE30\uB85D \uD615\uC2DD\uC744 \uD655\uC778\uD560 \uC218 \uC5C6\uC5B4 \uB36E\uC5B4\uC4F0\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4.");
   }
   if (hasTt)
     return migrateTt(message, settings, tt);
@@ -3863,6 +4114,7 @@ function migrateLegacy(message, settings) {
     record.outcomes[unit.id] = {
       state: "translated",
       text,
+      migrated: "0.4",
       ...Array.isArray(old.edited) && old.edited.includes(index) ? { edited: true } : {},
       ...record.at !== undefined ? { at: record.at } : {}
     };
@@ -3880,7 +4132,7 @@ function migrateLegacy(message, settings) {
   };
 }
 async function auditLegacy(port, chat, settings, uid) {
-  const report = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, paragraph05: 0 }, rows: [] };
+  const report = { counts: { inherited: 0, partial: 0, preserved: 0, conflict: 0, migrated: 0, existing: 0, paragraph05: 0 }, rows: [] };
   for (const message of await port.recent(chat, uid)) {
     const value = migrateLegacy(message, settings);
     if (value.kind !== "none")
@@ -3895,6 +4147,7 @@ var object = (value) => !!value && typeof value === "object" && !Array.isArray(v
 var init_migration = __esm(() => {
   init_shared();
   init_swipe_repair();
+  init_legacy_inline();
   init_paragraphs();
   init_engine();
   init_units();
@@ -3957,6 +4210,7 @@ function spindlePort(api, options) {
   if (!/^\d+\.\d+\.\d+/.test(api.host?.lumiverseVersion ?? ""))
     options.notify("\uD638\uC2A4\uD2B8 \uBC84\uC804\uC744 \uD655\uC778\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. \uC0AC\uC6A9 \uAC00\uB2A5\uD55C \uAE30\uB2A5\uC73C\uB85C \uC2DC\uB3C4\uD569\uB2C8\uB2E4.");
   const cache = new Map, loads = new Map, queues = new Map;
+  const prepared = new Set, epochs = new Map;
   const key = (chat, uid) => JSON.stringify([uid ?? options.userId, chat]);
   const observe = (message, uid) => {
     const k = key(message.chatId, uid), rows = cache.get(k) ?? new Map;
@@ -3988,29 +4242,34 @@ function spindlePort(api, options) {
         return row;
       }
       const k = key(chat, uid);
-      if (!cache.has(k) || id && !cache.get(k).has(id)) {
+      if (!prepared.has(k) || loads.has(k) || id && !cache.get(k)?.has(id)) {
         let loading = loads.get(k);
         if (!loading) {
+          const epoch = epochs.get(k);
           loading = (async () => {
             const tail = typeof options.tail === "function" ? await options.tail(uid) : options.tail ?? 20;
             if (!Number.isSafeInteger(tail) || tail < 1)
               throw new Error("\uB05D \uBA54\uC2DC\uC9C0 \uC870\uD68C \uAC1C\uC218\uB97C \uD655\uC778\uD574 \uC8FC\uC138\uC694.");
             const read = api.chat.getMessages.bind(api.chat);
             const rows = await read(chat, { tail });
+            if (epochs.get(k) !== epoch)
+              return;
             if (!cache.has(k))
               cache.set(k, new Map);
-            for (const raw of rows) {
+            for (const raw of rows.slice(-tail)) {
               const row = normalizeMessage(raw, chat);
               if (row && !cache.get(k).has(row.id))
                 observe(row, uid);
             }
+            prepared.add(k);
           })();
           loads.set(k, loading);
         }
         try {
           await loading;
         } finally {
-          loads.delete(k);
+          if (loads.get(k) === loading)
+            loads.delete(k);
         }
       }
       return port.peek(chat, id, uid);
@@ -4105,9 +4364,13 @@ function spindlePort(api, options) {
       return [...cache.get(key(chat, uid))?.values() ?? []];
     },
     reset(uid) {
-      for (const k of cache.keys())
-        if (JSON.parse(k)[0] === (uid ?? options.userId ?? null))
+      for (const k of new Set([...cache.keys(), ...loads.keys(), ...prepared]))
+        if (JSON.parse(k)[0] === (uid ?? options.userId ?? null)) {
+          epochs.set(k, (epochs.get(k) ?? 0) + 1);
           cache.delete(k);
+          loads.delete(k);
+          prepared.delete(k);
+        }
     },
     async writeLegacy(chat, id, patch, uid) {
       await enqueue(chat, id, uid, async () => {
@@ -4147,6 +4410,7 @@ function renderProcessor(service, options) {
       return;
     if (!await options.enabled(ctx.chatId, ctx.userId))
       return;
+    await options.prepare?.(ctx.chatId, ctx.userId);
     const settings = await options.settings(ctx.chatId, ctx.userId);
     try {
       await service.migrateForRender(ctx.chatId, ctx.messageId, settings, ctx.userId, () => options.enabled(ctx.chatId, ctx.userId));
@@ -4189,10 +4453,12 @@ function attachRuntime(api, service, options) {
       handled.delete(handled.values().next().value);
   };
   const processor = renderProcessor(service, options);
-  api.registerMessageContentProcessor(async (ctx) => {
+  const process = async (ctx) => {
     if (!disposed)
       return processor(ctx);
-  });
+  };
+  if (options.registerProcessor !== false)
+    api.registerMessageContentProcessor(process);
   const end = async (event, uid) => {
     if (options.eligibleEvent && !options.eligibleEvent(event, uid))
       return;
@@ -4257,6 +4523,7 @@ function attachRuntime(api, service, options) {
     active.clear();
     handled.clear();
   }, {
+    process,
     ended: end,
     cancelUser: (uid) => {
       for (const [key, abort] of active)
@@ -4821,12 +5088,12 @@ class TranslationHost {
         return;
       }
       const mark = records.migrations?.find((m) => sameIdentity(m.identity, identity) && m.stamp === stamp);
-      if (mark) {
+      if (mark && !(mark.kind === "partial" && readRecord(message, identity))) {
         this.migrationChecks.set(key, { stamp, result: mark });
         return;
       }
       const result = migrateLegacy(message, settings);
-      if (result.kind === "none" || result.kind === "conflict") {
+      if (result.kind === "none" || result.kind === "conflict" || result.kind === "existing" || result.kind === "migrated" && !result.supplemented) {
         this.migrationChecks.set(key, { stamp, result });
         return;
       }
@@ -4836,7 +5103,13 @@ class TranslationHost {
       const current = this.current(chat, id, uid);
       if (!current || migrationStamp(current, settings) !== stamp || JSON.stringify(current.metadata[RECORD_KEY]) !== recordsStamp)
         return;
-      const value = result.record ? upsertRecord(current, identity, result.record) : recordsFrom(current);
+      const value = result.supplemented ? recordsFrom(current) : result.record ? upsertRecord(current, identity, result.record) : recordsFrom(current);
+      if (result.supplemented && result.record) {
+        const entry = value.entries.find((e) => sameIdentity(e.identity, identity) && e.record.source === current.content);
+        if (!entry)
+          return;
+        entry.record = result.record;
+      }
       value.migrations = [
         ...(value.migrations ?? []).filter((m) => stillExists(current, m.identity) && !sameIdentity(m.identity, identity)),
         { identity, stamp, kind: result.kind, reasons: result.reasons }
@@ -5847,7 +6120,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v14";
+var SELF_VERSION = "0.6.0-v15";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;
@@ -6537,6 +6810,8 @@ function trial() {
   });
   const service = new TranslationHost(port, (view) => send({ type: "rebuild_view", view }, view.userId));
   const runtime = attachRuntime(spindle, service, {
+    registerProcessor: false,
+    prepare: (chat, uid) => port.prepare(chat, uid),
     settings: trialSettings,
     requestSettings: trialRequestSettings,
     enabled: async (_chat, uid) => (await loadStore(uid)).rebuildTrial === true,
@@ -6592,3 +6867,8 @@ async function prepareTrial(chatId, uid, recover = false) {
       await trial().runtime.catchUp(chatId, latest.id, latest.content, uid);
   }
 }
+spindle.registerMessageContentProcessor(async (ctx) => {
+  if (ctx.origin !== "render" || !ctx.messageId || ctx.isUser || !(await loadStore(ctx.userId)).rebuildTrial)
+    return;
+  return trial().runtime.process(ctx);
+});

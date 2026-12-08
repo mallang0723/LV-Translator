@@ -116,7 +116,7 @@ export function mountRebuildForm(root: HTMLElement, host: RebuildFormHost) {
             if (stopped || !host.enabled() || host.room() !== room) return;
             output.replaceChildren();
             const summary = document.createElement('p');
-            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 충돌 ${report.counts.conflict} / 이어받음(0.5 문단 키) ${report.counts.paragraph05}`;
+            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 이어받음 완료 ${report.counts.migrated} / 새 기록 있음 ${report.counts.existing} / 충돌 ${report.counts.conflict} / 이어받음(0.5 문단 키) ${report.counts.paragraph05}`;
             output.append(summary);
             const list = document.createElement('ol');
             for (const row of report.rows) {

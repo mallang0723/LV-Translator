@@ -22,6 +22,7 @@ export interface BindingOptions {
 export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connections' | 'host'>, options: BindingOptions): HostPort & { recent(chat: string, uid?: string): Promise<Message[]>; prepare(chat: string, uid?: string): Promise<Message[]>; reset(uid?: string): void; writeLegacy(chat: string, id: string, patch: Record<string, unknown>, uid?: string): Promise<void> } {
   if (!/^\d+\.\d+\.\d+/.test(api.host?.lumiverseVersion ?? '')) options.notify('호스트 버전을 확인하지 못했습니다. 사용 가능한 기능으로 시도합니다.');
   const cache = new Map<string, Map<string, Message>>(), loads = new Map<string, Promise<void>>(), queues = new Map<string, Promise<void>>();
+  const prepared = new Set<string>(), epochs = new Map<string, number>();
   const key = (chat: string, uid?: string) => JSON.stringify([uid ?? options.userId, chat]);
   const observe = (message: Message, uid?: string) => {
     const k = key(message.chatId, uid), rows = cache.get(k) ?? new Map();
@@ -40,20 +41,23 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
     async readById(chat, id, uid) {
       if (options.readById) { const row = await options.readById(chat, id, uid); if (row) observe(row, uid); return row; }
       const k = key(chat, uid);
-      if (!cache.has(k) || (id && !cache.get(k)!.has(id))) {
+      if (!prepared.has(k) || loads.has(k) || (id && !cache.get(k)?.has(id))) {
         let loading = loads.get(k);
         if (!loading) {
+          const epoch = epochs.get(k);
           loading = (async () => {
             const tail = typeof options.tail === 'function' ? await options.tail(uid) : options.tail ?? 20;
             if (!Number.isSafeInteger(tail) || tail < 1) throw new Error('끝 메시지 조회 개수를 확인해 주세요.');
             const read = api.chat.getMessages.bind(api.chat) as (id: string, options: { tail: number }) => Promise<unknown[]>;
             const rows = await read(chat, { tail });
+            if (epochs.get(k) !== epoch) return;
             if (!cache.has(k)) cache.set(k, new Map());
-            for (const raw of rows) { const row = normalizeMessage(raw, chat); if (row && !cache.get(k)!.has(row.id)) observe(row, uid); }
+            for (const raw of rows.slice(-tail)) { const row = normalizeMessage(raw, chat); if (row && !cache.get(k)!.has(row.id)) observe(row, uid); }
+            prepared.add(k);
           })();
           loads.set(k, loading);
         }
-        try { await loading; } finally { loads.delete(k); }
+        try { await loading; } finally { if (loads.get(k) === loading) loads.delete(k); }
       }
       return port.peek!(chat, id, uid);
     },
@@ -114,7 +118,11 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
       return (await read(chat, { tail })).slice(-tail).flatMap(raw => { const row = normalizeMessage(raw, chat); return row ? [row] : []; });
     },
     async prepare(chat: string, uid?: string) { await port.readById(chat, '', uid); return [...(cache.get(key(chat, uid))?.values() ?? [])]; },
-    reset(uid?: string) { for (const k of cache.keys()) if (JSON.parse(k)[0] === (uid ?? options.userId ?? null)) cache.delete(k); },
+    reset(uid?: string) {
+      for (const k of new Set([...cache.keys(), ...loads.keys(), ...prepared])) if (JSON.parse(k)[0] === (uid ?? options.userId ?? null)) {
+        epochs.set(k, (epochs.get(k) ?? 0) + 1); cache.delete(k); loads.delete(k); prepared.delete(k);
+      }
+    },
     async writeLegacy(chat: string, id: string, patch: Record<string, unknown>, uid?: string) {
       await enqueue(chat, id, uid, async () => {
         const current = port.peek!(chat, id, uid);
@@ -140,6 +148,8 @@ export function normalizeMessage(raw: unknown, chatId: string): Message | null {
     metadata: row.metadata ?? row.extra?.spindle_metadata ?? {} };
 }
 export interface RuntimeOptions {
+  registerProcessor?: boolean;
+  prepare?(chatId: string, userId?: string): Promise<unknown>;
   settings(chatId: string, userId?: string): Promise<Settings>;
   requestSettings?(chatId: string, messageId: string, userId?: string): Promise<Settings>;
   enabled(chatId: string, userId?: string): Promise<boolean>;
@@ -156,6 +166,7 @@ export function renderProcessor(service: TranslationHost, options: RuntimeOption
     // This processor also runs before DB writes. Never persist a translated display as source.
     if (ctx.origin !== 'render' || !ctx.messageId || ctx.isUser) return;
     if (!(await options.enabled(ctx.chatId, ctx.userId))) return;
+    await options.prepare?.(ctx.chatId, ctx.userId);
     const settings = await options.settings(ctx.chatId, ctx.userId);
     try { await service.migrateForRender(ctx.chatId, ctx.messageId, settings, ctx.userId, () => options.enabled(ctx.chatId, ctx.userId)); }
     catch { options.notify('옛 번역 기록을 승계하지 못했습니다. 옛 기록은 보존했으며 다음 표시 때 다시 시도합니다.'); }
@@ -167,7 +178,7 @@ export function renderProcessor(service: TranslationHost, options: RuntimeOption
   };
 }
 /** Renderer and lifecycle share identity checks; automatic work has its own user setting. */
-export function attachRuntime(api: Pick<SpindleAPI, 'on' | 'registerMessageContentProcessor'>, service: TranslationHost, options: RuntimeOptions): (() => void) & { ended(event: GenerationEndedPayloadDTO, uid?: string): Promise<void>; cancelUser(uid?: string): void; catchUp(chat: string, id: string, source: string, uid?: string): Promise<void> } {
+export function attachRuntime(api: Pick<SpindleAPI, 'on' | 'registerMessageContentProcessor'>, service: TranslationHost, options: RuntimeOptions): (() => void) & { process(ctx: MessageContentProcessorCtxDTO): Promise<MessageContentProcessorResultDTO | void>; ended(event: GenerationEndedPayloadDTO, uid?: string): Promise<void>; cancelUser(uid?: string): void; catchUp(chat: string, id: string, source: string, uid?: string): Promise<void> } {
   if (options.handledLimit !== undefined && (!Number.isSafeInteger(options.handledLimit) || options.handledLimit < 1)) throw new Error('생성 중복 기억 개수를 확인해 주세요.');
   let disposed = false;
   const active = new Map<string, AbortController>();
@@ -188,7 +199,8 @@ export function attachRuntime(api: Pick<SpindleAPI, 'on' | 'registerMessageConte
     while (handled.size > (options.handledLimit ?? 200)) handled.delete(handled.values().next().value!);
   };
   const processor = renderProcessor(service, options);
-  api.registerMessageContentProcessor(async ctx => { if (!disposed) return processor(ctx); });
+  const process = async (ctx: MessageContentProcessorCtxDTO) => { if (!disposed) return processor(ctx); };
+  if (options.registerProcessor !== false) api.registerMessageContentProcessor(process);
   const end = async (event: GenerationEndedPayloadDTO, uid?: string) => {
     if (options.eligibleEvent && !options.eligibleEvent(event, uid)) return;
     if (disposed || !event.messageId || event.error || event.generationType === 'impersonate' || event.generationType === 'quiet') return;
@@ -220,6 +232,7 @@ export function attachRuntime(api: Pick<SpindleAPI, 'on' | 'registerMessageConte
       else if (event.chatId && event.messageId) service.forget(event.chatId, event.messageId, uid);
     }) as never));
   return Object.assign(() => { offMessages.forEach(off => off()); disposed = true; offStart(); offEnd(); offStop(); for (const abort of active.values()) abort.abort(); active.clear(); handled.clear(); }, {
+    process,
     ended: end,
     cancelUser: (uid?: string) => { for (const [key, abort] of active) if (JSON.parse(key)[0] === (uid ?? null)) abort.abort(); },
     async catchUp(chat: string, id: string, source: string, uid?: string) {

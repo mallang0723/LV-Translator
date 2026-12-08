@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v14
+// st_translator 0.6.0-v15
 
 // src/host-emu/rebuild-compare.ts
 var SYNC_SOURCE_PREF = "translation-presets-glossary-sync-source";
@@ -2754,8 +2754,11 @@ function hideThinkInField(field, enabled = () => true) {
   set.call(field, visible(get.call(field)));
 }
 
+// src/host/legacy-inline.ts
+var WRAPPERS = new Set("strong b em i u s del ins span font mark a small big sub sup q abbr cite".split(" "));
+
 // src/host/migration.ts
-var MIGRATION_LABELS = { inherited: "승계", partial: "부분 승계", preserved: "옛 형식 보존", conflict: "충돌", none: "옛 기록 없음" };
+var MIGRATION_LABELS = { inherited: "승계", partial: "부분 승계", preserved: "옛 형식 보존", conflict: "충돌", existing: "새 기록 있음(충돌 없음)", migrated: "이어받음 완료(새 기록 있음, 출처: 옛 기록)", none: "옛 기록 없음" };
 
 // src/host-emu/rebuild-form.ts
 function paintGuideFields(form, store, room) {
@@ -2914,7 +2917,7 @@ function mountRebuildForm(root, host) {
               return;
             output.replaceChildren();
             const summary = document.createElement("p");
-            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 충돌 ${report.counts.conflict} / 이어받음(0.5 문단 키) ${report.counts.paragraph05}`;
+            summary.textContent = `승계 ${report.counts.inherited} / 부분 ${report.counts.partial} / 보존 ${report.counts.preserved} / 이어받음 완료 ${report.counts.migrated} / 새 기록 있음 ${report.counts.existing} / 충돌 ${report.counts.conflict} / 이어받음(0.5 문단 키) ${report.counts.paragraph05}`;
             output.append(summary);
             const list = document.createElement("ol");
             for (const row of report.rows) {
@@ -3150,6 +3153,64 @@ function createRenderWatch(options) {
       generations.clear();
       finalSources.clear();
       endedGenerations.clear();
+    }
+  };
+}
+
+// src/host/engine-switch.ts
+function createEngineSwitchWatch(options) {
+  const timer = options.timer ?? { set: (run, ms) => setTimeout(run, ms), clear: (id) => clearTimeout(id) };
+  let epoch = 0, pending;
+  const clear = () => {
+    epoch++;
+    if (pending?.timer !== undefined)
+      timer.clear(pending.timer);
+    pending = undefined;
+  };
+  return {
+    clear,
+    rendered(chat, id) {
+      if (!pending?.armed || !pending.enabled || pending.chat !== chat)
+        return;
+      pending.ids.delete(id);
+      if (!pending.ids.size)
+        clear();
+    },
+    async change(enabled, chat, ids) {
+      clear();
+      const current = epoch;
+      const fallback = () => {
+        if (current === epoch) {
+          clear();
+          options.notify(enabled ? "새로고침하면 새 번역 엔진이 적용됩니다" : "새로고침하면 기존 번역 엔진이 적용됩니다");
+        }
+      };
+      pending = { armed: false, enabled, chat, ids: new Set(ids) };
+      if (ids.length)
+        pending.timer = timer.set(fallback, RENDER_WAIT_MS);
+      try {
+        if (enabled)
+          await options.prepare(chat);
+      } catch {
+        fallback();
+        return;
+      }
+      if (current !== epoch || !pending)
+        return;
+      if (pending.timer !== undefined)
+        timer.clear(pending.timer);
+      pending.armed = true;
+      if (ids.length)
+        pending.timer = timer.set(fallback, RENDER_WAIT_MS);
+      try {
+        if (!options.invalidate) {
+          fallback();
+          return;
+        }
+        options.invalidate(["*"]);
+      } catch {
+        fallback();
+      }
     }
   };
 }
@@ -12810,6 +12871,11 @@ function setup(ctx) {
       pocket?.scan();
     }
   });
+  const engineSwitch = createEngineSwitchWatch({
+    prepare: (room) => call("rebuild.prepare", [room]),
+    invalidate: ctx.display?.invalidate ? (vars) => ctx.display?.invalidate(vars) : undefined,
+    notify: (text) => notify("info", text)
+  });
   const trialView = (id) => {
     const view = renderWatch.view(chatId, id);
     return view && pocket ? pocket.decorate(id, view) : view;
@@ -13020,6 +13086,7 @@ function setup(ctx) {
   function resetChat(next) {
     if (next !== chatId) {
       pocket?.reset();
+      engineSwitch.clear();
       renderWatch.clear();
       settingsHost.reset();
       visible.reset();
@@ -13271,6 +13338,8 @@ function setup(ctx) {
     const msg = raw;
     switch (msg?.type) {
       case "rebuild_view": {
+        if (msg.view.rendered)
+          engineSwitch.rendered(msg.view.chatId, msg.view.messageId);
         if (store?.rebuildTrial && msg.view.chatId === chatId) {
           const previous = renderWatch.view(chatId, msg.view.messageId);
           renderWatch.receive(msg.view, msg.reason);
@@ -13279,6 +13348,7 @@ function setup(ctx) {
         return;
       }
       case "state": {
+        const switched = store !== null && !!store.rebuildTrial !== !!msg.store.rebuildTrial;
         store = msg.store;
         trialFields = msg.trialFields;
         if (!store.rebuildTrial)
@@ -13289,7 +13359,10 @@ function setup(ctx) {
         pocket?.scan();
         renderDraftButton();
         original.refreshMessages();
-        if (store.rebuildTrial && chatId)
+        if (switched && chatId) {
+          const ids = Array.from(document.querySelectorAll("[data-message-id]"), (node) => node.getAttribute("data-message-id")).filter((id) => !cache.has(chatId, id) || cache.isAssistant(chatId, id));
+          engineSwitch.change(store.rebuildTrial === true, chatId, ids);
+        } else if (store.rebuildTrial && chatId)
           call("rebuild.prepare", [chatId]).catch(() => {});
         return;
       }
@@ -13331,6 +13404,7 @@ function setup(ctx) {
     visible.destroy();
     pocket?.stop();
     renderWatch.clear();
+    engineSwitch.clear();
     original.stop();
     offEvents.forEach((off) => off());
     for (const held of heldEnds.values())
