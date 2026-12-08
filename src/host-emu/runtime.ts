@@ -24,6 +24,8 @@ export interface EmuOptions {
   storage: MarinaraStorage;
   /** Chat id of the chat on screen (Lumiverse route), or null. */
   activeChatId: () => string | null;
+  /** Optional host document adapter, composed with message lookup compatibility. */
+  document?: Document;
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
   /** How long a storage call may stay unanswered before the original gets an error instead (default 20 s). */
   storageTimeoutMs?: number;
@@ -116,7 +118,7 @@ function shadowStorage(activeChatId: () => string | null): Storage {
 export function runOriginal(opts: EmuOptions): EmuHandle {
   const log = opts.log ?? console;
   const api = createApiFetch(opts.bridge, window.fetch.bind(window));
-  const doc = shadowDocument();
+  const doc = shadowDocument(opts.document);
   const win = shadowWindow(api, doc);
   const cleanups: Array<() => unknown> = [watchOnPrimary()];
   const timers = new Set<ReturnType<typeof setTimeout>>();

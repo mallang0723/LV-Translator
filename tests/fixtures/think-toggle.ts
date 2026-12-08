@@ -55,7 +55,7 @@ Object.assign(window, {
       startOriginal({ bridge, storage, activeChatId: () => 'chat', addStyle: (css) => {
         const style = document.createElement('style'); style.textContent = css; document.head.append(style); return () => style.remove();
       } });
-      let values: Omit<LvValues, 'asDefault'> = { ...DEFAULT_SETTINGS, excludeThinking: enabled, voice: { from: '', backupSaved: false, backupPrompt: '', backupEnabled: false } };
+      let values: Omit<LvValues, 'asDefault'> = { ...DEFAULT_SETTINGS, excludeThinking: enabled, paraNoExpand: false, voice: { from: '', backupSaved: false, backupPrompt: '', backupEnabled: false } };
       mountLvForm(document.querySelector('#settings')!, {
         state: () => ({ ready: true, chatKey: 'chat', hasChat: true, values, connections: [['connection', 'Test']], connectionNote: { text: '', kind: '' }, linkNote: '', bundles: [] }),
         save: async (v) => { values = v; enabled = v.excludeThinking; },

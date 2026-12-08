@@ -6,6 +6,7 @@ import type { HostBridge } from './api';
 import { startDomBridge } from './dom-bridge';
 import { installQueryClient, type MessageCache } from './message-cache';
 import { type EmuHandle, type MarinaraStorage, runOriginal } from './runtime';
+import { paragraphViewAdapter } from './para-view';
 import { SHIM_CSS } from './shim-css';
 
 export interface StartOptions {
@@ -38,11 +39,13 @@ export function startOriginal(opts: StartOptions): { stop(): void; emu: EmuHandl
   // Before the original starts: it looks for the cache while it starts.
   const removeCache = opts.cache ? installQueryClient(opts.cache) : () => {};
   // When enabled, thinking tags are excluded: added to the tag list the original reads, never to what is saved (adapter/think-tags.ts).
-  const emu = runOriginal({ ctx: opts.ctx, source: opts.source ?? ORIGINAL, bridge: opts.bridge, storage: thinkAwareStorage(opts.storage), activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
+  const paragraphView = paragraphViewAdapter(thinkAwareStorage(opts.storage));
+  const emu = runOriginal({ document: paragraphView.document, ctx: opts.ctx, source: opts.source ?? ORIGINAL, bridge: opts.bridge, storage: paragraphView.storage, activeChatId: opts.activeChatId, storageTimeoutMs: opts.storageTimeoutMs });
   return {
     emu,
     stop() {
       emu.cleanup();
+      paragraphView.stop();
       dom.destroy();
       removeCache();
       removeStyle();

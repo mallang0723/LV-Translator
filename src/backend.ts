@@ -98,7 +98,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.5.13';
+const SELF_VERSION = '0.5.14-v1';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -338,7 +338,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
     }
     if (msg.op === 'lv.save') {
       // Our own settings, saved by the original form's one save button (src/host-emu/lv-form.ts). Answers only once they are stored.
-      const arg = (msg.args[0] ?? {}) as { chatId?: string | null; settings?: unknown; asDefault?: boolean; connectionId?: string; excludeThinking?: boolean };
+      const arg = (msg.args[0] ?? {}) as { chatId?: string | null; settings?: unknown; asDefault?: boolean; connectionId?: string; excludeThinking?: boolean; paraNoExpand?: boolean };
       const chatId = typeof arg.chatId === 'string' && arg.chatId ? arg.chatId : null;
       const store = await loadStore(uid);
       const settings = normalizeSettings(arg.settings, store.defaults, store.userBundles);
@@ -349,6 +349,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       if (arg.asDefault && chatId) store.defaults = { ...settings, voiceFrom: '', voiceBackupSaved: false, voiceBackupPrompt: '', voiceBackupEnabled: false };
       else if (!chatId) store.defaults = settings;
       else store.defaults = { ...store.defaults, connectionId: id };
+      if (typeof arg.paraNoExpand === 'boolean') store.paraNoExpand = arg.paraNoExpand;
       if (typeof arg.excludeThinking === 'boolean') store.excludeThinking = arg.excludeThinking;
       await saveStore(uid, store);
       reply({ ok: true, data: true });
@@ -357,7 +358,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
     }
     if (msg.op === 'storage.get') {
       await migrateGlossary(uid);
-      reply({ ok: true, data: { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      reply({ ok: true, data: { ...await readTtConfig(uid, true), lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
       return;
     }
     if (msg.op === 'storage.patch') {
@@ -368,7 +369,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       if (pending?.length && next.config && next.config !== prev.config) voiceRebases.set(userKey(uid), applyRebases(next.config as never, pending));
       await spindle.userStorage.setJson(TT_CONFIG_PATH, next, { indent: 2, userId: uid });
       configCache.set(userKey(uid), { at: Date.now(), value: next as TtConfig });
-      reply({ ok: true, data: { ...next, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      reply({ ok: true, data: { ...next, lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
       // The glossary the memory extension reads is the original's: the chat on screen may just have changed it.
       const open = lastChat.get(userKey(uid));
       if (open) void publishGlossary(uid, open);

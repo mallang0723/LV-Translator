@@ -58,3 +58,22 @@ test('thinking exclusion defaults ON; OFF is per-user across chats and storage r
   // Another user store with no saved value still defaults ON.
   await withHost({}, async (h) => expect(h.store().excludeThinking).toBe(true));
 });
+
+test('paragraph no-expand defaults OFF and persists as a per-user adapter setting', async () => {
+  expect(normalizeStore(null).paraNoExpand).toBe(false);
+  expect(normalizeStore({ paraNoExpand: 'true' }).paraNoExpand).toBe(false);
+  await withHost({}, async (h) => {
+    const settings = normalizeStore(null).defaults;
+    await h.send({ type: 'emu', id: 'on', op: 'lv.save', args: [{ chatId: 'chat', settings, paraNoExpand: true }] });
+    expect(h.store().paraNoExpand).toBe(true);
+    expect(h.store().chats.chat.paraNoExpand).toBeUndefined();
+    await h.send({ type: 'emu', id: 'get', op: 'storage.get', args: [] });
+    expect(result(h, 'get').data.lvParaNoExpand).toBe(true);
+    await h.send({ type: 'emu', id: 'other', op: 'lv.save', args: [{ chatId: 'another', settings }] });
+    expect(h.store().paraNoExpand).toBe(true);
+    await h.send({ type: 'emu', id: 'off', op: 'lv.save', args: [{ chatId: 'chat', settings, paraNoExpand: false }] });
+    await h.send({ type: 'emu', id: 'patch', op: 'storage.patch', args: [{ config: { paragraph: { viewMode: 'both' } } }] });
+    expect(result(h, 'patch').data.lvParaNoExpand).toBe(false);
+    expect(h.ttConfig().lvParaNoExpand).toBeUndefined();
+  });
+});

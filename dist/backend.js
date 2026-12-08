@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.5.13
+// st_translator 0.5.14-v1
 
 // src/adapter/host.ts
 function hostCaps(api) {
@@ -1656,7 +1656,7 @@ function normalizeStore(value) {
     seen.add(id);
     userPresets.push({ id, name, prompt });
   }
-  return { version: 1, excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes), defaults, chats };
+  return { version: 1, paraNoExpand: bool(raw.paraNoExpand, false), excludeThinking: bool(raw.excludeThinking, true), view: normalizeView(raw.view), userPresets, userBundles, notes: notesTools.normalizeNotes(raw.notes), defaults, chats };
 }
 function settingsFor(store, chatId) {
   return chatId && store.chats[chatId] ? store.chats[chatId] : store.defaults;
@@ -2669,7 +2669,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.5.13";
+var SELF_VERSION = "0.5.14-v1";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;
@@ -2886,6 +2886,8 @@ async function emu(uid, msg) {
         store.defaults = settings;
       else
         store.defaults = { ...store.defaults, connectionId: id };
+      if (typeof arg.paraNoExpand === "boolean")
+        store.paraNoExpand = arg.paraNoExpand;
       if (typeof arg.excludeThinking === "boolean")
         store.excludeThinking = arg.excludeThinking;
       await saveStore(uid, store);
@@ -2895,7 +2897,7 @@ async function emu(uid, msg) {
     }
     if (msg.op === "storage.get") {
       await migrateGlossary(uid);
-      reply({ ok: true, data: { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      reply({ ok: true, data: { ...await readTtConfig(uid, true), lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
       return;
     }
     if (msg.op === "storage.patch") {
@@ -2906,7 +2908,7 @@ async function emu(uid, msg) {
         voiceRebases.set(userKey(uid), applyRebases(next.config, pending));
       await spindle.userStorage.setJson(TT_CONFIG_PATH, next, { indent: 2, userId: uid });
       configCache.set(userKey(uid), { at: Date.now(), value: next });
-      reply({ ok: true, data: { ...next, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      reply({ ok: true, data: { ...next, lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
       const open = lastChat.get(userKey(uid));
       if (open)
         publishGlossary(uid, open);
