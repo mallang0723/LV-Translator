@@ -1,4 +1,4 @@
-# 원작 화면 동등성 표 — 번역 프리셋·단어장 1.10.0 → LV-Translator 0.5.12
+# 원작 화면 동등성 표 — 번역 프리셋·단어장 1.10.0 → LV-Translator 0.5.13
 
 원작: `tlsiddl/marinara-translation-tools` `0ff1338`(1.10.0). 원작 파일은 `src/vendor/tt-1.10.0/`에 **바이트 그대로** 들어 있고(`npm run verify:original`: 파일 9개, 바이트 동일 9, 패치 0), 호스트 차이는 `src/host-emu/`(어댑터)에서 흡수하며, 0.5.11부터 UUID 생성 2곳은 빌드 시 메모리에서만 치환한다. 원작 `extension.js`는 이 두 앵커를 치환한 뒤 통째로 실행된다(화면·DOM·CSS·문구는 원작의 코드 그대로).
 
