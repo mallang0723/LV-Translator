@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v18
+// st_translator 0.6.0-v19
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -4237,6 +4237,21 @@ var init_migration = __esm(() => {
 });
 
 // src/host/bulk.ts
+function exceptionReason(error) {
+  const message = error instanceof Error ? error.message : "";
+  if ([
+    "\uC800\uC7A5 \uC911 \uBA54\uC2DC\uC9C0\uAC00 \uBC14\uB00C\uC5C8\uC2B5\uB2C8\uB2E4.",
+    "\uC774\uC804 \uD310\uC815 \uB4A4 \uC6D0\uBB38\uC774\uB098 \uBC88\uC5ED \uAE30\uB85D\uC774 \uBC14\uB00C\uC5B4 \uC800\uC7A5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.",
+    "\uBA54\uC2DC\uC9C0\uAC00 \uBC14\uB00C\uC5B4 \uC800\uC7A5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.",
+    "\uC6D0\uBB38 \uB610\uB294 \uC2A4\uC640\uC774\uD504\uAC00 \uBC14\uB00C\uC5B4 \uBC88\uC5ED \uAE30\uB85D\uC744 \uC800\uC7A5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.",
+    "\uC0DD\uC131\uB41C \uC6D0\uBB38\uC774 \uBC14\uB00C\uC5B4 \uC790\uB3D9 \uBC88\uC5ED\uC744 \uC2DC\uC791\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4."
+  ].includes(message))
+    return "changed";
+  if (["\uC800\uC7A5\uD560 \uBA54\uC2DC\uC9C0\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.", "\uBA54\uC2DC\uC9C0\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4.", "\uBA54\uC2DC\uC9C0\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. \uC124\uC815\uC758 \uB05D \uBA54\uC2DC\uC9C0 \uC870\uD68C \uAC1C\uC218\uB97C \uB298\uB824 \uC8FC\uC138\uC694.", "\uD604\uC7AC \uC2A4\uC640\uC774\uD504\uB97C \uCC3E\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4."].includes(message))
+    return "missing-message";
+  return "exception";
+}
+
 class BulkTranslation {
   options;
   active = new Map;
@@ -4277,14 +4292,21 @@ class BulkTranslation {
           progress.processed++;
           continue;
         }
+        let stage = "settings";
+        const diagnose = (reasons) => {
+          progress.failures = [...progress.failures ?? [], { position: progress.processed + 1, stage, reasons }];
+        };
         try {
           const settings = await o.settings(chat, row.id, uid);
+          stage = "read";
           if ((await o.service.read(chat, row.id, settings, mode, uid)).source !== row.content) {
             progress.skipped++;
             progress.processed++;
             continue;
           }
+          stage = "migration";
           await o.service.migrateForRender(chat, row.id, settings, uid, allowed, true);
+          stage = "read";
           let view = await o.service.read(chat, row.id, settings, mode, uid);
           const batch = cards.find((c) => c.id === row.id && c.source === row.content)?.cards ?? [];
           const cardTexts = await o.cardsEnabled(uid) ? batch : [];
@@ -4296,10 +4318,13 @@ class BulkTranslation {
               progress.stopped = true;
               break;
             }
+            stage = "body";
             if (!view.assessment.complete || view.cancelled)
               view = await o.service.run(chat, row.id, settings, mode, abort.signal, row.content, uid, false, false, true);
-            if (cardMissing() && await allowed())
+            if (cardMissing() && await allowed()) {
+              stage = "cards";
               view = await o.service.runCards(chat, row.id, row.content, cardTexts, settings, mode, async () => await allowed() && await o.cardsEnabled(uid), uid, abort.signal);
+            }
             if (abort.signal.aborted && view.source === row.content)
               view = await o.service.cancel(chat, row.id, settings, mode, uid);
             if (abort.signal.aborted) {
@@ -4307,17 +4332,22 @@ class BulkTranslation {
               progress.stopped = true;
             } else if (view.assessment.complete && !cardMissing())
               progress.done++;
-            else if (view.assessment.translated || Object.keys(view.cards ?? {}).length)
-              progress.partial++;
-            else
-              progress.failed++;
+            else {
+              if (view.assessment.translated || Object.keys(view.cards ?? {}).length)
+                progress.partial++;
+              else
+                progress.failed++;
+              diagnose([...view.failureReasons ?? [], ...cardMissing() ? ["cards-incomplete"] : []].filter((v, i, all) => all.indexOf(v) === i));
+            }
           }
-        } catch {
+        } catch (error) {
           if (abort.signal.aborted) {
             progress.cancelled++;
             progress.stopped = true;
-          } else
+          } else {
             progress.failed++;
+            diagnose([exceptionReason(error)]);
+          }
         }
         progress.processed++;
         o.progress({ ...progress }, uid, chat);
@@ -4372,12 +4402,17 @@ function buildPubFromRecord(plan, record, language, kept = new Set, now) {
 function publicationMetadata(message, language, kept, now) {
   const identity = identify(message);
   const record = identity && recordsFrom(message).entries.find((e) => sameIdentity(e.identity, identity) && e.record.source === message.content)?.record;
-  const want = record ? buildPubFromRecord(planSource(message.content, record.rules), record, record.targetLanguage ?? language, kept, now) : null;
-  if (!want)
-    return message.metadata;
   const old = message.metadata.st_translator;
   const own = old && typeof old === "object" && !Array.isArray(old) ? old : {};
   const have = own.pub;
+  if (!record)
+    return message.metadata;
+  const plan = planSource(message.content, record.rules);
+  if (have != null && !assess(plan, record).complete)
+    return message.metadata;
+  const want = buildPubFromRecord(plan, record, record.targetLanguage ?? language, kept, now);
+  if (!want)
+    return message.metadata;
   if (want && have && JSON.stringify({ ...have, at: 0 }) === JSON.stringify({ ...want, at: 0 }))
     return message.metadata;
   const next = { ...own, v: own.v ?? 1, pub: want };
@@ -5438,6 +5473,12 @@ class TranslationHost {
     const original = !!identity && recordsFrom(message).entries.find((e) => sameIdentity(e.identity, identity))?.view === "original";
     const cards = identity ? recordsFrom(message).entries.find((e) => sameIdentity(e.identity, identity) && e.record.source === message.content)?.cards : undefined;
     const display = compose(plan, record, mode, settingsSignature(settings), renderContent);
+    const failureReasons = [...new Set(display.assessment.pendingIds.map((id) => {
+      const outcome = record?.outcomes[id];
+      if (outcome?.state === "failed" || outcome?.state === "pending")
+        return outcome.error ?? "incomplete";
+      return outcome?.state === "translated" && outcome.refreshPending ? "retained" : "incomplete";
+    }))];
     const missed = legacyMissing(message, settings, display.assessment.pendingIds.filter((id) => record?.outcomes[id]?.state !== "translated"));
     if (missed && record)
       display.status = `${missed}\uAC1C \uBB38\uB2E8\uC740 \uC61B \uBC88\uC5ED\uC744 \uC774\uC5B4\uBC1B\uC9C0 \uBABB\uD568${display.assessment.missing > missed ? ` \xB7 ${display.assessment.missing - missed}\uAC1C \uBB38\uB2E8 \uBBF8\uBC88\uC5ED` : ""}`;
@@ -5456,6 +5497,7 @@ class TranslationHost {
       ...display,
       original,
       revision: JSON.stringify([identity, record?.outcomes, mode, original, cards]),
+      ...failureReasons.length ? { failureReasons } : {},
       ...original ? { content: renderContent ?? message.content } : {},
       ...legacyPreserved ? { legacyPreserved: true, status: "\uC774\uC804 \uBC88\uC5ED \uC788\uC74C(\uC61B \uD615\uC2DD) \xB7 \uC0C8\uB85C \uBC88\uC5ED\uC744 \uB20C\uB7EC \uC8FC\uC138\uC694." } : {}
     };
@@ -5614,8 +5656,8 @@ class TranslationHost {
       const message = await this.message(chat, id, uid), identity = identify(message);
       if (this.jobs.has(key))
         throw new Error("\uBC88\uC5ED \uC911\u2026");
-      if (message.isUser || !identity)
-        throw new Error("AI \uBA54\uC2DC\uC9C0\uB97C \uC120\uD0DD\uD574 \uC8FC\uC138\uC694.");
+      if (!identity || !this.manageable(message))
+        throw new Error("\uBC88\uC5ED \uAE30\uB85D\uC774 \uC788\uB294 \uC0AC\uC6A9\uC790 \uBA54\uC2DC\uC9C0 \uB610\uB294 AI \uBA54\uC2DC\uC9C0\uB97C \uC120\uD0DD\uD574 \uC8FC\uC138\uC694.");
       const view = this.view(message, settings, mode, uid), records = recordsFrom(message);
       const record = readRecord(message, identity);
       if (action === "clear")
@@ -5634,10 +5676,14 @@ class TranslationHost {
           return this.view(this.current(chat, id, uid), settings, mode, uid);
       }
       this.cancelled.delete(key);
-      return await this.run(chat, id, settings, mode, undefined, message.content, uid, action === "retranslate");
+      return await this.run(chat, id, settings, mode, undefined, message.content, uid, action === "retranslate", false, !!message.isUser && !!record);
     } finally {
       this.actions.delete(key);
     }
+  }
+  manageable(message) {
+    const identity = identify(message);
+    return !message.isUser || !!identity && !!readRecord(message, identity);
   }
   editor(message, settings, draft) {
     const identity = identify(message);
@@ -5650,13 +5696,13 @@ class TranslationHost {
   }
   async compare(chat, id, settings, uid) {
     const message = await this.message(chat, id, uid);
-    if (message.isUser)
-      throw new Error("AI \uBA54\uC2DC\uC9C0\uB97C \uC120\uD0DD\uD574 \uC8FC\uC138\uC694.");
+    if (!this.manageable(message))
+      throw new Error("\uBC88\uC5ED \uAE30\uB85D\uC774 \uC788\uB294 \uC0AC\uC6A9\uC790 \uBA54\uC2DC\uC9C0 \uB610\uB294 AI \uBA54\uC2DC\uC9C0\uB97C \uC120\uD0DD\uD574 \uC8FC\uC138\uC694.");
     return this.editor(message, settings);
   }
   async preview(chat, id, token, ids, settings, uid, signal) {
     const message = await this.message(chat, id, uid), editor = this.editor(message, settings);
-    if (message.isUser || token !== editor.token || ids.some((id) => !editor.rows.some((r) => r.id === id && !r.readOnly)))
+    if (!this.manageable(message) || token !== editor.token || ids.some((id) => !editor.rows.some((r) => r.id === id && !r.readOnly)))
       throw new Error("\uADF8 \uC0AC\uC774 \uBA54\uC2DC\uC9C0 \uB0B4\uC6A9\uC774 \uBC14\uB00C\uC5C8\uC2B5\uB2C8\uB2E4. \uCC3D\uC744 \uB2EB\uACE0 \uB2E4\uC2DC \uC5F4\uC5B4 \uC8FC\uC138\uC694.");
     const result = await translate(message.content, settings, {
       retranslate: true,
@@ -5690,7 +5736,7 @@ class TranslationHost {
     if (this.jobs.has(keyFor(chat, id, uid)) || this.cardJobs.has(keyFor(chat, id, uid)))
       throw new Error("\uBC88\uC5ED \uC911\u2026");
     const message = await this.message(chat, id, uid), editor = this.editor(message, settings), identity = identify(message);
-    if (message.isUser || !identity || token !== editor.token)
+    if (!this.manageable(message) || !identity || token !== editor.token)
       throw new Error("\uADF8 \uC0AC\uC774 \uBA54\uC2DC\uC9C0 \uB0B4\uC6A9\uC774 \uBC14\uB00C\uC5C8\uC2B5\uB2C8\uB2E4. \uCC3D\uC744 \uB2EB\uACE0 \uB2E4\uC2DC \uC5F4\uC5B4 \uC8FC\uC138\uC694.");
     const previous = readRecord(message, identity), plan = savedPlan(planSource(message.content, settings.rules), previous);
     const record = reusable(plan, previous);
@@ -6381,7 +6427,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v18";
+var SELF_VERSION = "0.6.0-v19";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;

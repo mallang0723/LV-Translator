@@ -1,4 +1,4 @@
-import { reusable, savedPlan, type RecordV1 } from '../core/engine';
+import { assess, reusable, savedPlan, type RecordV1 } from '../core/engine';
 import { planSource, type Plan } from '../core/units';
 import { identify, recordsFrom, sameIdentity, type Message } from './records';
 import { buildPubFromTt, blockKey, contentUnits, type TtRecord } from '../adapter/pub';
@@ -35,13 +35,16 @@ export function buildPubFromRecord(plan: Plan, record: RecordV1, language: strin
 export function publicationMetadata(message: Message, language: string, kept: ReadonlySet<string>, now: number) {
   const identity = identify(message);
   const record = identity && recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity) && e.record.source === message.content)?.record;
-  const want = record ? buildPubFromRecord(planSource(message.content, record.rules), record, record.targetLanguage ?? language, kept, now) : null;
-  // ON may replace the public copy only after translating or inheriting content.
-  // Edits, clears and untranslated swipes must never erase a legacy publication.
-  if (!want) return message.metadata;
   const old = message.metadata.st_translator;
   const own = old && typeof old === 'object' && !Array.isArray(old) ? old as Record<string, unknown> : {};
   const have = own.pub;
+  if (!record) return message.metadata;
+  const plan = planSource(message.content, record.rules);
+  // Preserve the last public copy until every required unit is complete, including
+  // failed retranslations retaining old text. A first publication may be partial.
+  if (have != null && !assess(plan, record).complete) return message.metadata;
+  const want = buildPubFromRecord(plan, record, record.targetLanguage ?? language, kept, now);
+  if (!want) return message.metadata;
   if (want && have && JSON.stringify({ ...have as object, at: 0 }) === JSON.stringify({ ...want, at: 0 })) return message.metadata;
   const next = { ...own, v: own.v ?? 1, pub: want };
   return { ...message.metadata, st_translator: next };

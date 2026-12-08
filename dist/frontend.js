@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v18
+// st_translator 0.6.0-v19
 
 // src/adapter/think-tags.ts
 var THINK_TAGS = ["think", "thinking", "reasoning"];
@@ -626,6 +626,22 @@ function mountLvForm(root, host) {
 }
 
 // src/host-emu/rebuild-bulk.ts
+function diagnostics(value) {
+  const stages = { settings: "설정 준비", read: "기록 조회", migration: "옛 기록 승계", body: "본문 번역·저장", cards: "카드 번역·저장" };
+  const reasons = {
+    reply: "응답 검증 실패(JSON·단위 ID·보호 구문·목표 언어 확인)",
+    request: "번역 요청 실패",
+    limit: "응답 길이 제한 또는 안전 필터",
+    cancelled: "요청 취소",
+    retained: "재번역 미완료로 이전 번역 유지",
+    incomplete: "완전성 검사 미통과",
+    changed: "처리 중 원문 또는 기록 변경",
+    "missing-message": "메시지 또는 스와이프를 찾지 못함",
+    exception: "처리 예외(원인 미확정)",
+    "cards-incomplete": "카드 번역 미완료"
+  };
+  return (value.failures ?? []).map((f) => ` · 조회 범위 ${f.position}번째 (${stages[f.stage]}): ${f.reasons.map((r) => reasons[r] ?? "원인 미확정").join(", ")}`).join("");
+}
 function mountBulk(root, host) {
   let room = "", running = false, disposed = false;
   let box, output, stop;
@@ -678,7 +694,7 @@ function mountBulk(root, host) {
     host.run(room, host.cards()).then((value) => {
       if (disposed || host.room() !== current || !host.enabled() || !output)
         return;
-      output.textContent = `일괄 번역 ${value.stopped ? "중지" : "완료"}: 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 중지됨 ${value.cancelled}개 · 건너뜀 ${value.skipped}개 · 남음 ${value.total - value.processed}개`;
+      output.textContent = `일괄 번역 ${value.stopped ? "중지" : "완료"}: 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 중지됨 ${value.cancelled}개 · 건너뜀 ${value.skipped}개 · 남음 ${value.total - value.processed}개${diagnostics(value)}`;
     }).catch((error) => {
       if (!disposed && output && host.room() === current && host.enabled())
         output.textContent = error instanceof Error ? error.message : "일괄 번역을 시작하지 못했습니다.";
@@ -694,7 +710,7 @@ function mountBulk(root, host) {
     progress(chat, value) {
       if (!running || chat !== room || host.room() !== room || !host.enabled() || !output)
         return;
-      output.textContent = `일괄 번역 중… ${value.processed}/${value.total} · 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 중지됨 ${value.cancelled}개`;
+      output.textContent = `일괄 번역 중… ${value.processed}/${value.total} · 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 중지됨 ${value.cancelled}개${diagnostics(value)}`;
     },
     reset() {
       cancel();
@@ -11678,7 +11694,7 @@ function startDomBridge(root = document, options = {}) {
     }, AUTO_DELAY_MS));
   }
   function tag(message) {
-    if (options.trial?.enabled() && options.trial.eligible?.(message.getAttribute("data-message-id") ?? "") !== false) {
+    if (options.trial && trialEligible(message.getAttribute("data-message-id") ?? "")) {
       for (const node of Array.from(message.querySelectorAll(".mari-message-content, .mari-message-actions")))
         node.classList.remove("mari-message-content", "mari-message-actions", "ptx-hidden");
       for (const node of Array.from(message.querySelectorAll("[data-ptx-hidden]")))
@@ -11745,13 +11761,16 @@ function startDomBridge(root = document, options = {}) {
       added.add(b);
     }
   }
+  function trialEligible(id) {
+    return !!options.trial?.enabled() && (options.trial.eligible?.(id) !== false || options.trial.view?.(id)?.attempted === true);
+  }
   function scan() {
     if (destroyed)
       return;
     const seen = new Map;
     for (const m of Array.from(root.querySelectorAll("[data-message-id]"))) {
       const id = m.getAttribute("data-message-id");
-      if (options.trial?.enabled() && id && options.trial.eligible?.(id) !== false) {
+      if (id && trialEligible(id)) {
         const owner = seen.get(id);
         if (owner) {
           if (!owner.contains(m)) {

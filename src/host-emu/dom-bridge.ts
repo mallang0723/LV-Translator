@@ -565,7 +565,7 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
   }
 
   function tag(message: Element): void {
-    if (options.trial?.enabled() && options.trial.eligible?.(message.getAttribute('data-message-id') ?? '') !== false) {
+    if (options.trial && trialEligible(message.getAttribute('data-message-id') ?? '')) {
       for (const node of Array.from(message.querySelectorAll('.mari-message-content, .mari-message-actions'))) node.classList.remove('mari-message-content', 'mari-message-actions', 'ptx-hidden');
       for (const node of Array.from(message.querySelectorAll('[data-ptx-hidden]'))) node.removeAttribute('data-ptx-hidden');
       for (const node of Array.from(message.querySelectorAll('.ptx-view, .ptx-bar, [data-ptx-host-button]'))) {
@@ -622,13 +622,17 @@ export function startDomBridge(root: ParentNode = document, options: DomBridgeOp
     }
   }
 
+  function trialEligible(id: string): boolean {
+    return !!options.trial?.enabled() && (options.trial.eligible?.(id) !== false || options.trial.view?.(id)?.attempted === true);
+  }
+
   function scan(): void {
     if (destroyed) return;
     const seen = new Map<string, Element>();
     for (const m of Array.from(root.querySelectorAll('[data-message-id]'))) {
       const id = m.getAttribute('data-message-id');
       // The virtual row and its card may share an id. The outer row owns the UI.
-      if (options.trial?.enabled() && id && options.trial.eligible?.(id) !== false) {
+      if (id && trialEligible(id)) {
         const owner = seen.get(id);
         if (owner) {
           if (!owner.contains(m)) {

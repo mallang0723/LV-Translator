@@ -18,7 +18,7 @@ export interface HostPort {
   writeSource?(chat: string, id: string, expected: Message, next: Message, uid?: string, signal?: AbortSignal): Promise<Message>;
   complete(request: Request, signal?: AbortSignal, userId?: string, chatId?: string): Promise<Completion>;
 }
-export interface View extends Display { messageId: string; chatId: string; source: string; userId?: string; rendered?: boolean; attempted?: boolean; translating?: boolean; original?: boolean; revision?: string; cards?: CardDictionary; cardTranslating?: boolean; cancelled?: boolean; legacyPreserved?: boolean }
+export interface View extends Display { messageId: string; chatId: string; source: string; userId?: string; rendered?: boolean; attempted?: boolean; translating?: boolean; original?: boolean; revision?: string; cards?: CardDictionary; cardTranslating?: boolean; cancelled?: boolean; legacyPreserved?: boolean; failureReasons?: string[] }
 export interface Editor { token: string; rows: Array<{ id: string; source: string; text: string; edited: boolean; readOnly?: boolean; reason?: string; previewed?: boolean }> }
 const keyFor = (chat: string, id: string, uid?: string) => JSON.stringify([uid, chat, id]);
 export class TranslationHost {
@@ -134,6 +134,11 @@ export class TranslationHost {
     const original = !!identity && recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity))?.view === 'original';
     const cards = identity ? recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity) && e.record.source === message.content)?.cards : undefined;
     const display = compose(plan, record, mode, settingsSignature(settings), renderContent);
+    const failureReasons = [...new Set(display.assessment.pendingIds.map(id => {
+      const outcome = record?.outcomes[id];
+      if (outcome?.state === 'failed' || outcome?.state === 'pending') return outcome.error ?? 'incomplete';
+      return outcome?.state === 'translated' && outcome.refreshPending ? 'retained' : 'incomplete';
+    }))];
     const missed = legacyMissing(message, settings, display.assessment.pendingIds.filter(id => record?.outcomes[id]?.state !== 'translated'));
     if (missed && record) display.status = `${missed}개 문단은 옛 번역을 이어받지 못함${display.assessment.missing > missed ? ` · ${display.assessment.missing - missed}개 문단 미번역` : ''}`;
     const legacyPreserved = !record && this.migrationChecks.get(keyFor(message.chatId, message.id, uid))?.result.kind === 'preserved';
@@ -142,6 +147,7 @@ export class TranslationHost {
       attempted: !!record, translating: this.jobs.has(keyFor(message.chatId, message.id, uid)) || this.cardJobs.has(keyFor(message.chatId, message.id, uid)),
       cardTranslating: this.cardJobs.has(keyFor(message.chatId, message.id, uid)), cards,
       ...(uid ? { userId: uid } : {}), ...display, original, revision: JSON.stringify([identity, record?.outcomes, mode, original, cards]),
+      ...(failureReasons.length ? { failureReasons } : {}),
       ...(original ? { content: renderContent ?? message.content } : {}),
       ...(legacyPreserved ? { legacyPreserved: true, status: '이전 번역 있음(옛 형식) · 새로 번역을 눌러 주세요.' } : {}) };
   }
@@ -261,7 +267,7 @@ export class TranslationHost {
     try {
       const message = await this.message(chat, id, uid), identity = identify(message);
       if (this.jobs.has(key)) throw new Error('번역 중…');
-      if (message.isUser || !identity) throw new Error('AI 메시지를 선택해 주세요.');
+      if (!identity || !this.manageable(message)) throw new Error('번역 기록이 있는 사용자 메시지 또는 AI 메시지를 선택해 주세요.');
       const view = this.view(message, settings, mode, uid), records = recordsFrom(message);
       const record = readRecord(message, identity);
       if (action === 'clear') records.entries = records.entries.filter(e => e.record.source !== record?.source || !sameIdentity(e.identity, identity));
@@ -276,8 +282,12 @@ export class TranslationHost {
         if (action === 'clear' || view.assessment.complete) return this.view(this.current(chat, id, uid)!, settings, mode, uid);
       }
       this.cancelled.delete(key);
-      return await this.run(chat, id, settings, mode, undefined, message.content, uid, action === 'retranslate');
+      return await this.run(chat, id, settings, mode, undefined, message.content, uid, action === 'retranslate', false, !!message.isUser && !!record);
     } finally { this.actions.delete(key); }
+  }
+  private manageable(message: Message): boolean {
+    const identity = identify(message);
+    return !message.isUser || !!identity && !!readRecord(message, identity);
   }
   private editor(message: Message, settings: Settings, draft?: RecordV1): Editor {
     const identity = identify(message);
@@ -290,12 +300,12 @@ export class TranslationHost {
   }
   async compare(chat: string, id: string, settings: Settings, uid?: string): Promise<Editor> {
     const message = await this.message(chat, id, uid);
-    if (message.isUser) throw new Error('AI 메시지를 선택해 주세요.');
+    if (!this.manageable(message)) throw new Error('번역 기록이 있는 사용자 메시지 또는 AI 메시지를 선택해 주세요.');
     return this.editor(message, settings);
   }
   async preview(chat: string, id: string, token: string, ids: string[], settings: Settings, uid?: string, signal?: AbortSignal): Promise<Editor> {
     const message = await this.message(chat, id, uid), editor = this.editor(message, settings);
-    if (message.isUser || token !== editor.token || ids.some(id => !editor.rows.some(r => r.id === id && !r.readOnly))) throw new Error('그 사이 메시지 내용이 바뀌었습니다. 창을 닫고 다시 열어 주세요.');
+    if (!this.manageable(message) || token !== editor.token || ids.some(id => !editor.rows.some(r => r.id === id && !r.readOnly))) throw new Error('그 사이 메시지 내용이 바뀌었습니다. 창을 닫고 다시 열어 주세요.');
     const result = await translate(message.content, settings, { retranslate: true, onlyIds: ids, signal,
       complete: (request, signal) => this.port.complete(request, signal, uid, chat),
     }, readRecord(message, identify(message)!));
@@ -319,7 +329,7 @@ export class TranslationHost {
   private async editUnlocked(chat: string, id: string, token: string, edits: Record<string, string>, settings: Settings, mode: DisplayMode, uid?: string, options: { ai?: Record<string, string>; syncSource?: boolean; signal?: AbortSignal } = {}): Promise<View> {
     if (this.jobs.has(keyFor(chat, id, uid)) || this.cardJobs.has(keyFor(chat, id, uid))) throw new Error('번역 중…');
     const message = await this.message(chat, id, uid), editor = this.editor(message, settings), identity = identify(message);
-    if (message.isUser || !identity || token !== editor.token) throw new Error('그 사이 메시지 내용이 바뀌었습니다. 창을 닫고 다시 열어 주세요.');
+    if (!this.manageable(message) || !identity || token !== editor.token) throw new Error('그 사이 메시지 내용이 바뀌었습니다. 창을 닫고 다시 열어 주세요.');
     const previous = readRecord(message, identity), plan = savedPlan(planSource(message.content, settings.rules), previous);
     const record = reusable(plan, previous); record.signature = settingsSignature(settings); record.rules = plan.rules;
     for (const [unit, text] of Object.entries({ ...options.ai, ...edits })) {

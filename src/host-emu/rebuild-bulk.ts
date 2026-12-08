@@ -8,6 +8,13 @@ interface Host {
   run(chat: string, cards: BulkCards[]): Promise<BulkProgress>;
   cancel(chat: string): Promise<unknown>;
 }
+function diagnostics(value: BulkProgress): string {
+  const stages = { settings: '설정 준비', read: '기록 조회', migration: '옛 기록 승계', body: '본문 번역·저장', cards: '카드 번역·저장' };
+  const reasons: Record<string, string> = { reply: '응답 검증 실패(JSON·단위 ID·보호 구문·목표 언어 확인)', request: '번역 요청 실패',
+    limit: '응답 길이 제한 또는 안전 필터', cancelled: '요청 취소', retained: '재번역 미완료로 이전 번역 유지', incomplete: '완전성 검사 미통과',
+    changed: '처리 중 원문 또는 기록 변경', 'missing-message': '메시지 또는 스와이프를 찾지 못함', exception: '처리 예외(원인 미확정)', 'cards-incomplete': '카드 번역 미완료' };
+  return (value.failures ?? []).map(f => ` · 조회 범위 ${f.position}번째 (${stages[f.stage]}): ${f.reasons.map(r => reasons[r] ?? '원인 미확정').join(', ')}`).join('');
+}
 /** Capture the existing entry only while ON; keep progress in the settings flow. */
 export function mountBulk(root: HTMLElement, host: Host) {
   let room = '', running = false, disposed = false;
@@ -36,7 +43,7 @@ export function mountBulk(root: HTMLElement, host: Host) {
     const current = room;
     void host.run(room, host.cards()).then(value => {
       if (disposed || host.room() !== current || !host.enabled() || !output) return;
-      output.textContent = `일괄 번역 ${value.stopped ? '중지' : '완료'}: 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 중지됨 ${value.cancelled}개 · 건너뜀 ${value.skipped}개 · 남음 ${value.total - value.processed}개`;
+      output.textContent = `일괄 번역 ${value.stopped ? '중지' : '완료'}: 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 중지됨 ${value.cancelled}개 · 건너뜀 ${value.skipped}개 · 남음 ${value.total - value.processed}개${diagnostics(value)}`;
     }).catch(error => {
       if (!disposed && output && host.room() === current && host.enabled()) output.textContent = error instanceof Error ? error.message : '일괄 번역을 시작하지 못했습니다.';
     }).finally(() => { running = false; if (stop) stop.hidden = true; });
@@ -46,7 +53,7 @@ export function mountBulk(root: HTMLElement, host: Host) {
     isRunning: () => running,
     progress(chat: string, value: BulkProgress) {
       if (!running || chat !== room || host.room() !== room || !host.enabled() || !output) return;
-      output.textContent = `일괄 번역 중… ${value.processed}/${value.total} · 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 중지됨 ${value.cancelled}개`;
+      output.textContent = `일괄 번역 중… ${value.processed}/${value.total} · 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 중지됨 ${value.cancelled}개${diagnostics(value)}`;
     },
     reset() { cancel(); box?.remove(); },
     stop() { cancel(); disposed = true; root.removeEventListener('click', click, true); box?.remove(); },
