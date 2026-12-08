@@ -1,3 +1,5 @@
+import { BulkTranslation, type BulkCards } from './host/bulk';
+import { publicationMetadata } from './host/publication';
 import { assess, settingsSignature, type RecordV1 } from './core/engine';
 import { planSource } from './core/units';
 // Backend worker: settings, the host stand-in for the original Translation Tools 1.10.0 (src/host-emu), the memory
@@ -5,7 +7,7 @@ import { planSource } from './core/units';
 
 declare const spindle: import('lumiverse-spindle-types').SpindleAPI;
 
-import { spindlePort, attachRuntime } from './host/spindle';
+import { spindlePort, attachRuntime, normalizeMessage } from './host/spindle';
 import { requestContext } from './host/context';
 import { translateInput } from './host/input';
 import { SettingsRepository, legacyProjection, engineScope, ensureRoom, type EngineSettings } from './host/settings';
@@ -138,7 +140,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.6.0-v16';
+const SELF_VERSION = '0.6.0-v17';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -253,6 +255,7 @@ spindle.on('GENERATION_STARTED' as never, ((payload: { chatId?: string; generati
   if (payload.generationType === 'quiet' || payload.generationType === 'impersonate') return;
   if (payload?.chatId) {
     generationActive.set(payload.chatId, true);
+    bulkRuntime?.cancel(payload.chatId, uid);
     stoppedRooms.delete(generationKey(uid, payload.chatId));
     if (payload.generationId) newestGeneration.set(generationKey(uid, payload.chatId), payload.generationId);
   }
@@ -280,7 +283,15 @@ async function projectionFor(uid: Uid, chatId: string) {
 
 /** Brings `pub` in line with the message's current content after a swipe or an edit, when that changes anything. */
 async function refreshPub(uid: Uid, chatId: string, raw: { id?: string; content?: string; swipe_id?: number; metadata?: Record<string, unknown>; extra?: Record<string, unknown> }): Promise<void> {
-  if ((await loadStore(uid)).rebuildTrial) return;
+  if ((await loadStore(uid)).rebuildTrial) {
+    const message = normalizeMessage(raw, chatId);
+    if (message) {
+      const { port, service } = trial();
+      if (!port.peek?.(chatId, message.id, uid)) service.observe(message, uid);
+      await port.refreshPublication(chatId, message.id, uid);
+    }
+    return;
+  }
   if (!raw.id || typeof raw.content !== 'string') return;
   const meta = raw.metadata ?? (isObject(raw.extra?.spindle_metadata) ? (raw.extra!.spindle_metadata as Record<string, unknown>) : undefined);
   const st = isObject(meta?.[METADATA_KEY]) ? (meta![METADATA_KEY] as Record<string, unknown>) : null;
@@ -411,6 +422,16 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       } finally { emuAborts.delete(msg.id); }
       return;
     }
+    if (msg.op === 'rebuild.bulk' || msg.op === 'rebuild.bulk.cancel') {
+      if (!(await loadStore(uid)).rebuildTrial) throw new Error('새 엔진이 꺼져 있습니다.');
+      const chat = String(msg.args[0] ?? '');
+      if (!chat || lastChat.get(userKey(uid)) && lastChat.get(userKey(uid)) !== chat) throw new Error('현재 방을 선택해 주세요.');
+      if (msg.op === 'rebuild.bulk.cancel') { bulk().cancel(chat, uid); reply({ ok: true, data: true }); return; }
+      const cards = msg.args[1] ?? [];
+      if (!Array.isArray(cards) || !cards.every(c => c && typeof c.id === 'string' && typeof c.source === 'string' &&
+        Array.isArray(c.cards) && c.cards.every((row: unknown) => Array.isArray(row) && row.every(t => typeof t === 'string')))) throw new Error('카드 글자를 확인해 주세요.');
+      reply({ ok: true, data: await bulk().run(chat, cards as BulkCards[], uid) }); return;
+    }
     if (msg.op === 'rebuild.migration.audit') {
       if (!(await loadStore(uid)).rebuildTrial) throw new Error('시험용 새 코어가 꺼져 있습니다.');
       const room = String(msg.args[0] ?? '');
@@ -531,7 +552,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
           }
           return v;
         });
-        if (!enabled) { switchingOff.add(userKey(uid)); trialRuntime?.runtime.cancelUser(uid); }
+        if (!enabled) { switchingOff.add(userKey(uid)); trialRuntime?.runtime.cancelUser(uid); bulkRuntime?.cancelUser(uid); }
         trialRuntime?.port.reset(uid);
         reply({ ok: true, data: true }); await sendState(uid); return;
       }
@@ -547,7 +568,7 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       if (typeof arg.rebuildTrial === 'boolean') store.rebuildTrial = arg.rebuildTrial;
       if (Number.isSafeInteger(arg.rebuildTail) && arg.rebuildTail! > 0) store.rebuildTail = arg.rebuildTail;
       if (Number.isSafeInteger(arg.rebuildRepairs) && arg.rebuildRepairs! >= 0) store.rebuildRepairs = arg.rebuildRepairs;
-      if (!store.rebuildTrial) trialRuntime?.runtime.cancelUser(uid);
+      if (!store.rebuildTrial) { trialRuntime?.runtime.cancelUser(uid); bulkRuntime?.cancelUser(uid); }
       trialRuntime?.port.reset(uid);
       if (typeof arg.excludeThinking === 'boolean') store.excludeThinking = arg.excludeThinking;
       await saveStore(uid, store);
@@ -659,6 +680,7 @@ async function handle(msg: ToBackend, uid: Uid): Promise<void> {
         else h.chats.delete(msg.chatId);
       }
       hints.set(userKey(uid), h);
+      if (lastChat.get(userKey(uid)) !== msg.chatId) bulkRuntime?.cancelUser(uid);
       if (msg.chatId) lastChat.set(userKey(uid), msg.chatId);
       if (msg.open && msg.chatId) void publishGlossary(uid, msg.chatId);
       if (msg.chatId && (await loadStore(uid)).rebuildTrial) void prepareTrial(msg.chatId, uid, msg.open === true).catch(() => {});
@@ -750,6 +772,11 @@ function trial() {
   if (trialRuntime) return trialRuntime;
   const port = spindlePort(spindle, {
     tail: async uid => (await loadStore(uid)).rebuildTail ?? 20,
+    publication: async (message, uid) => {
+      if (!(await loadStore(uid)).rebuildTrial || await peerState() !== 'ok') return message.metadata;
+      const projection = await projectionFor(uid, message.chatId);
+      return publicationMetadata(message, projection.language, projection.kept, Date.now());
+    },
     connection: async (chatId, uid) => ({ id: effectiveConnectionId(await loadStore(uid), chatId), hint: hintFor(uid, chatId) }),
     notify: message => spindle.log.warn(`[translator] ${message}`),
   });
@@ -808,3 +835,15 @@ spindle.registerMessageContentProcessor(async ctx => {
   if (ctx.origin !== 'render' || !ctx.messageId || ctx.isUser || !(await loadStore(ctx.userId)).rebuildTrial) return;
   return trial().runtime.process(ctx);
 });
+
+let bulkRuntime: BulkTranslation | undefined;
+function bulk() {
+  return bulkRuntime ??= new BulkTranslation({
+    service: trial().service, recent: (chat, uid) => trial().port.recent(chat, uid),
+    allowed: async (chat, uid) => (await loadStore(uid)).rebuildTrial === true && !generationActive.has(chat) &&
+      (!lastChat.get(userKey(uid)) || lastChat.get(userKey(uid)) === chat),
+    settings: trialRequestSettings, mode: trialMode,
+    cardsEnabled: async uid => (await loadStore(uid)).translateCards === true,
+    progress: (progress, uid, chat) => send({ type: 'rebuild_bulk_progress', chat, progress }, uid),
+  });
+}

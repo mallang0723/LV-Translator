@@ -2,7 +2,7 @@ import type { RecordV1 } from '../core/engine';
 import { hashText } from '../adapter/keys';
 export const RECORD_KEY = 'lv_translator_v060';
 export interface Message {
-  id: string; chatId: string; content: string; isUser?: boolean;
+  id: string; chatId: string; content: string; isUser?: boolean; role?: string; hidden?: boolean;
   swipes?: string[]; swipeIndex?: number; swipeDates?: number[];
   metadata: Record<string, unknown>;
 }

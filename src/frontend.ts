@@ -1,5 +1,7 @@
+import { mountBulk } from './host-emu/rebuild-bulk';
+import type { BulkCards, BulkProgress } from './host/bulk';
 import { openRebuildCompare } from './host-emu/rebuild-compare';
-import { startPocketCards } from './host/pocket';
+import { startPocketCards, collectPocket } from './host/pocket';
 import { draftStillCurrent } from './host/input';
 import { mountRebuildForm } from './host-emu/rebuild-form';
 import type { EngineSettings } from './host/settings';
@@ -401,7 +403,7 @@ export function setup(ctx: SpindleFrontendContext) {
   function resetChat(next: string | null): void {
     // Before the original sees the new chat id (it reads it from here): the old chat's prompt must not stay in its fields.
     if (next !== chatId) {
-      pocket?.reset();
+      pocket?.reset(); bulkForm.reset();
       engineSwitch.clear();
       renderWatch.clear();
       settingsHost.reset();
@@ -573,6 +575,23 @@ export function setup(ctx: SpindleFrontendContext) {
     };
   }
 
+  const bulkForm = mountBulk(settingsHost.element, {
+    enabled: () => store?.rebuildTrial === true, room: () => chatId ?? '',
+    cardsEnabled: () => store?.translateCards === true,
+    cards: () => {
+      if (!store?.translateCards) return [];
+      const rows = new Map<string, BulkCards>();
+      for (const card of collectPocket(document).cards) {
+        const id = ctx.dom.getMessageId(card.anchor), view = id && renderWatch.view(chatId, id);
+        if (!id || !view) continue;
+        const row = rows.get(id) ?? { id, source: view.source, cards: [] };
+        row.cards.push(card.texts); rows.set(id, row);
+      }
+      return [...rows.values()];
+    },
+    run: (chat, cards) => call<BulkProgress>('rebuild.bulk', [chat, cards]),
+    cancel: chat => call('rebuild.bulk.cancel', [chat]),
+  });
   const rebuildForm = mountRebuildForm(settingsHost.element, {
     audit: room => call<import('./host/migration').MigrationReport>('rebuild.migration.audit', [room]),
     enabled: () => store?.rebuildTrial === true,
@@ -644,7 +663,7 @@ export function setup(ctx: SpindleFrontendContext) {
         if (store?.rebuildTrial && msg.view.chatId === chatId) {
           const previous = renderWatch.view(chatId, msg.view.messageId);
           renderWatch.receive(msg.view, msg.reason);
-          void pocket?.afterView(previous, msg.view, current().autoTranslate && !manualCards.has(msg.view.messageId), msg.reason === 'snapshot');
+          void pocket?.afterView(previous, msg.view, current().autoTranslate && !bulkForm.isRunning() && !manualCards.has(msg.view.messageId), msg.reason === 'snapshot');
         }
         return;
       }
@@ -652,7 +671,7 @@ export function setup(ctx: SpindleFrontendContext) {
         const switched = store !== null && !!store.rebuildTrial !== !!msg.store.rebuildTrial;
         store = msg.store;
         trialFields = msg.trialFields;
-        if (!store.rebuildTrial) renderWatch.clear();
+        if (!store.rebuildTrial) { renderWatch.clear(); bulkForm.reset(); }
         connections = msg.connections;
         link = msg.link ?? 'none';
         renderPanel();
@@ -671,6 +690,7 @@ export function setup(ctx: SpindleFrontendContext) {
         else cache.remove(msg.chatId, msg.messageId);
         return;
       }
+      case 'rebuild_bulk_progress': { bulkForm.progress(msg.chat, msg.progress); return; }
       case 'rebuild_input_progress': { rpc.get(msg.requestId)?.progress?.(msg.missing); return; }
       case 'emu_result': {
         const waiter = rpc.get(msg.id);
@@ -692,7 +712,7 @@ export function setup(ctx: SpindleFrontendContext) {
     clearInterval(routeTimer);
     document.removeEventListener('visibilitychange', onVisible);
     closeCompare?.(); draftAbort?.abort();
-    rebuildForm.stop();
+    rebuildForm.stop(); bulkForm.stop();
     lvForm.stop();
     visible.destroy();
     pocket?.stop();

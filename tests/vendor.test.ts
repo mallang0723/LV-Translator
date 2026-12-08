@@ -32,7 +32,7 @@ describe('vendored Translation Tools 1.8.0 code', () => {
   });
 
   test('blocks equal the upstream commit when the clone is present', () => {
-    const clone = join(homedir(), 'dev/marinara-translation-tools-upstream');
+    const clone = process.env.UPSTREAM_TT ?? join(homedir(), 'dev/marinara-translation-tools-upstream');
     if (!existsSync(join(clone, '.git'))) return;
     let upstream: string;
     try {

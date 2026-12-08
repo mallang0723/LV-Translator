@@ -1,4 +1,83 @@
-// st_translator 0.6.0-v16
+// st_translator 0.6.0-v17
+
+// src/host-emu/rebuild-bulk.ts
+function mountBulk(root, host) {
+  let room = "", running = false, disposed = false;
+  let box, output, stop;
+  const cancel = () => {
+    if (running && room)
+      host.cancel(room).catch(() => {
+        if (output)
+          output.textContent = "중지 요청을 보내지 못했습니다. 다시 눌러 주세요.";
+      });
+  };
+  const click = (event) => {
+    const button = event.target?.closest("[data-tpg-bulk]");
+    if (!button || !host.enabled())
+      return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (running)
+      return;
+    room = host.room();
+    box?.remove();
+    box = root.ownerDocument.createElement("div");
+    box.setAttribute("data-rebuild-bulk", "");
+    output = root.ownerDocument.createElement("span");
+    output.setAttribute("role", "status");
+    stop = root.ownerDocument.createElement("button");
+    stop.type = "button";
+    stop.textContent = "중지";
+    stop.setAttribute("data-rebuild-bulk-stop", "");
+    stop.addEventListener("click", cancel);
+    box.append(output, stop);
+    if (host.cardsEnabled?.()) {
+      const note = root.ownerDocument.createElement("p");
+      note.textContent = "카드는 현재 화면에 표시된 것만 함께 번역합니다.";
+      box.append(note);
+    }
+    button.after(box);
+    if (!room) {
+      output.textContent = "현재 방을 선택해 주세요.";
+      stop.hidden = true;
+      return;
+    }
+    running = true;
+    output.textContent = "일괄 번역 준비 중…";
+    const current = room;
+    host.run(room, host.cards()).then((value) => {
+      if (disposed || host.room() !== current || !host.enabled() || !output)
+        return;
+      output.textContent = `일괄 번역 ${value.stopped ? "중지" : "완료"}: 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개 · 실패 ${value.failed}개 · 건너뜀 ${value.skipped}개 · 남음 ${value.total - value.processed}개`;
+    }).catch((error) => {
+      if (!disposed && output && host.room() === current && host.enabled())
+        output.textContent = error instanceof Error ? error.message : "일괄 번역을 시작하지 못했습니다.";
+    }).finally(() => {
+      running = false;
+      if (stop)
+        stop.hidden = true;
+    });
+  };
+  root.addEventListener("click", click, true);
+  return {
+    isRunning: () => running,
+    progress(chat, value) {
+      if (!running || chat !== room || host.room() !== room || !host.enabled() || !output)
+        return;
+      output.textContent = `일괄 번역 중… ${value.processed}/${value.total} · 성공 ${value.done}개 · 일부 문단 실패 ${value.partial}개`;
+    },
+    reset() {
+      cancel();
+      box?.remove();
+    },
+    stop() {
+      cancel();
+      disposed = true;
+      root.removeEventListener("click", click, true);
+      box?.remove();
+    }
+  };
+}
 
 // src/host-emu/rebuild-compare.ts
 var SYNC_SOURCE_PREF = "translation-presets-glossary-sync-source";
@@ -13093,6 +13172,7 @@ function setup(ctx) {
   function resetChat(next) {
     if (next !== chatId) {
       pocket?.reset();
+      bulkForm.reset();
       engineSwitch.clear();
       renderWatch.clear();
       settingsHost.reset();
@@ -13254,6 +13334,27 @@ function setup(ctx) {
       bundles: store.userBundles.map((b) => ({ id: b.id, name: b.name, glossary: b.glossary, freeContext: b.freeContext, incomingVoicePrompt: b.incomingVoicePrompt }))
     };
   }
+  const bulkForm = mountBulk(settingsHost.element, {
+    enabled: () => store?.rebuildTrial === true,
+    room: () => chatId ?? "",
+    cardsEnabled: () => store?.translateCards === true,
+    cards: () => {
+      if (!store?.translateCards)
+        return [];
+      const rows = new Map;
+      for (const card of collectPocket(document).cards) {
+        const id = ctx.dom.getMessageId(card.anchor), view = id && renderWatch.view(chatId, id);
+        if (!id || !view)
+          continue;
+        const row = rows.get(id) ?? { id, source: view.source, cards: [] };
+        row.cards.push(card.texts);
+        rows.set(id, row);
+      }
+      return [...rows.values()];
+    },
+    run: (chat, cards) => call("rebuild.bulk", [chat, cards]),
+    cancel: (chat) => call("rebuild.bulk.cancel", [chat])
+  });
   const rebuildForm = mountRebuildForm(settingsHost.element, {
     audit: (room) => call("rebuild.migration.audit", [room]),
     enabled: () => store?.rebuildTrial === true,
@@ -13350,7 +13451,7 @@ function setup(ctx) {
         if (store?.rebuildTrial && msg.view.chatId === chatId) {
           const previous = renderWatch.view(chatId, msg.view.messageId);
           renderWatch.receive(msg.view, msg.reason);
-          pocket?.afterView(previous, msg.view, current().autoTranslate && !manualCards.has(msg.view.messageId), msg.reason === "snapshot");
+          pocket?.afterView(previous, msg.view, current().autoTranslate && !bulkForm.isRunning() && !manualCards.has(msg.view.messageId), msg.reason === "snapshot");
         }
         return;
       }
@@ -13358,8 +13459,10 @@ function setup(ctx) {
         const switched = store !== null && !!store.rebuildTrial !== !!msg.store.rebuildTrial;
         store = msg.store;
         trialFields = msg.trialFields;
-        if (!store.rebuildTrial)
+        if (!store.rebuildTrial) {
           renderWatch.clear();
+          bulkForm.reset();
+        }
         connections = msg.connections;
         link = msg.link ?? "none";
         renderPanel();
@@ -13378,6 +13481,10 @@ function setup(ctx) {
           cache.upsert(msg.chatId, msg.row);
         else
           cache.remove(msg.chatId, msg.messageId);
+        return;
+      }
+      case "rebuild_bulk_progress": {
+        bulkForm.progress(msg.chat, msg.progress);
         return;
       }
       case "rebuild_input_progress": {
@@ -13407,6 +13514,7 @@ function setup(ctx) {
     closeCompare?.();
     draftAbort?.abort();
     rebuildForm.stop();
+    bulkForm.stop();
     lvForm.stop();
     visible.destroy();
     pocket?.stop();

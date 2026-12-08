@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v16
+// st_translator 0.6.0-v17
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -11,6 +11,23 @@ var __esm = (fn, res, err) => () => {
     throw err[0];
   return res;
 };
+
+// src/adapter/keys.ts
+function hashText(str) {
+  let h = 2166136261;
+  const s = String(str ?? "");
+  for (let i = 0;i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+function normalizeForKey(s) {
+  return String(s ?? "").replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB\uFF02]/g, '"').replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[*_~`#>]/g, "").replace(/\s+/g, " ").trim();
+}
+function blockKey(block) {
+  return hashText(normalizeForKey(block));
+}
 
 // src/core/cancel.ts
 function cancellable(work, signal) {
@@ -1708,23 +1725,6 @@ var init_engine = __esm(() => {
   REPLY_SEALS = /\{\{[\s\S]*?\}\}|`[^`\n]+`|<\/?(?!x\d+>)[a-zA-Z][^<>]*>|!\[[^\]]*\]\([^)]*\)|https?:\/\/[^\s<>()"]+/g;
 });
 
-// src/adapter/keys.ts
-function hashText(str) {
-  let h = 2166136261;
-  const s = String(str ?? "");
-  for (let i = 0;i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0).toString(36);
-}
-function normalizeForKey(s) {
-  return String(s ?? "").replace(/[\u201C\u201D\u201E\u201F\u00AB\u00BB\uFF02]/g, '"').replace(/[\u2018\u2019\u201A\u201B]/g, "'").replace(/[*_~`#>]/g, "").replace(/\s+/g, " ").trim();
-}
-function blockKey(block) {
-  return hashText(normalizeForKey(block));
-}
-
 // src/host/records.ts
 function identify(message, index = message.swipeIndex ?? 0) {
   const source = ((message.swipes?.length) ? message.swipes : [message.content])[index];
@@ -1785,154 +1785,78 @@ function upsertRecord(message, identity, record) {
 var RECORD_KEY = "lv_translator_v060";
 var init_records = () => {};
 
-// src/uuid.ts
-function newId(ctx) {
-  if (typeof ctx?.uuid?.v4 === "function")
-    return ctx.uuid.v4();
-  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = bytes[6] & 15 | 64;
-  bytes[8] = bytes[8] & 63 | 128;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
-
-// src/translate/protect.ts
-function parseTags(raw) {
-  const names = String(raw ?? "").split(/[,\s]+/).filter(Boolean).map((t) => t.replace(/^<\/?|\/?\s*>$/g, "").toLowerCase());
-  const bad = names.find((n) => !/^[a-z_][a-z0-9_-]*$/.test(n));
-  if (bad !== undefined)
-    throw new ExcludeRuleError(`\uD0DC\uADF8 \uC774\uB984 "${bad}" \uB97C \uC4F8 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC601\uBB38, \uC22B\uC790, \uD558\uC774\uD508, \uC5B8\uB354\uBC14\uB9CC \uC4F8 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`);
-  return [...new Set(names)];
-}
-function lenientTags(raw) {
-  const out = [];
-  for (const piece of String(raw ?? "").split(/[,\s]+/).filter(Boolean)) {
-    try {
-      out.push(...parseTags(piece));
-    } catch {}
+// src/translate/chunk.ts
+function findCut(text, from, limit) {
+  const end = from + limit;
+  const span = text.slice(from, end + 1);
+  let best = -1;
+  for (const m of span.matchAll(SENTENCE_BREAK)) {
+    const at = m.index + m[0].length;
+    if (at <= limit)
+      best = Math.max(best, at);
   }
-  return [...new Set(out)];
-}
-function protectElements(text, names, hold) {
-  const wanted = new Set(names.filter((n) => !EMPHASIS_TAGS.has(n) && !VOID_TAGS.has(n)));
-  if (!wanted.size)
-    return text;
-  const matches = [...text.matchAll(TAG_SCAN)];
-  let out = "";
-  let cursor = 0;
-  for (let i = 0;i < matches.length; i++) {
-    const m = matches[i];
-    const name = m[1]?.toLowerCase();
-    if (m.index < cursor || !name || !wanted.has(name) || m[0].startsWith("</") || m[0].endsWith("/>"))
-      continue;
-    let end = text.length;
-    let depth = 1;
-    for (let j = i + 1;j < matches.length; j++) {
-      const n = matches[j];
-      if (n[1]?.toLowerCase() !== name)
-        continue;
-      if (n[0].startsWith("</"))
-        depth--;
-      else if (!n[0].endsWith("/>"))
-        depth++;
-      if (!depth) {
-        end = n.index + n[0].length;
-        i = j;
+  const newline = span.lastIndexOf(`
+`, limit);
+  if (newline > 0)
+    best = Math.max(best, newline);
+  if (best <= 0) {
+    for (let i = Math.min(limit, span.length - 1);i > 0; i--) {
+      if (/\s/.test(span[i])) {
+        best = i;
         break;
       }
     }
-    out += text.slice(cursor, m.index) + hold(text.slice(m.index, end));
-    cursor = end;
   }
-  return out + text.slice(cursor);
+  let cut = best > 0 ? from + best : end;
+  const open = text.lastIndexOf("\u27E6", cut - 1);
+  if (open >= from) {
+    const close = text.indexOf("\u27E7", open);
+    if (close >= cut)
+      cut = open > from ? open : close + 1;
+  }
+  return cut;
 }
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-function parseExcludeRules(raw) {
-  const out = [];
-  raw.split(/\r?\n/).forEach((line, index) => {
-    const rule = line.trim();
-    if (!rule || rule.startsWith("#"))
-      return;
-    const where = `\uC81C\uC678 \uADDC\uCE59 ${index + 1}\uBC88\uC9F8 \uC904`;
-    const tag = /^<\s*([A-Za-z][\w:.-]*)\s*\/?>$/.exec(rule);
-    if (tag) {
-      const name = escapeRegExp(tag[1]);
-      out.push(new RegExp(`<${name}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${name}\\s*>|<${name}(?:\\s[^>]*)?\\/>`, "gi"));
-      return;
-    }
-    const re = /^\/(.+)\/([a-z]*)$/s.exec(rule);
-    if (re) {
-      let flags = re[2];
-      if (/[^gimsuy]/.test(flags))
-        throw new ExcludeRuleError(`${where}: \uC815\uADDC\uC2DD \uD50C\uB798\uADF8 "${flags}" \uB294 \uC4F8 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.`);
-      if (!flags.includes("g"))
-        flags += "g";
-      try {
-        const r = new RegExp(re[1], flags);
-        if (r.test(""))
-          throw new ExcludeRuleError(`${where}: \uBE48 \uBB38\uC790\uC5F4\uACFC \uC77C\uCE58\uD558\uB294 \uC815\uADDC\uC2DD\uC740 \uC4F8 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.`);
-        r.lastIndex = 0;
-        out.push(r);
-      } catch (e) {
-        if (e instanceof ExcludeRuleError)
-          throw e;
-        throw new ExcludeRuleError(`${where}: \uC815\uADDC\uC2DD \uC624\uB958 (${e.message})`);
-      }
-      return;
-    }
-    const range = rule.split(" ... ");
-    if (range.length === 2 && range[0].trim() && range[1].trim()) {
-      out.push(new RegExp(`${escapeRegExp(range[0].trim())}[\\s\\S]*?${escapeRegExp(range[1].trim())}`, "g"));
-      return;
-    }
-    throw new ExcludeRuleError(`${where}: "${rule}" \uB97C \uC774\uD574\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. /\uC815\uADDC\uC2DD/, \uC2DC\uC791 ... \uB05D \uC911 \uD558\uB098\uB85C \uC801\uC5B4 \uC8FC\uC138\uC694.`);
-  });
-  return out;
-}
-function protect(source, options) {
+function cutParagraph(paragraph, limit) {
   const pieces = [];
-  const hold = (piece) => {
-    pieces.push(piece.replace(MARKER, (m, n) => pieces[Number(n) - 1] ?? m));
-    return `\u27E6${pieces.length}\u27E7`;
-  };
-  let text = source.replace(MARKER, (m) => {
-    pieces.push(m);
-    return `\u27E6${pieces.length}\u27E7`;
-  });
-  for (const rule of parseExcludeRules(options.excludeRules))
-    text = text.replace(rule, (m) => hold(m));
-  text = protectElements(text, lenientTags(options.excludeTags ?? ""), hold);
-  if (options.protectCode)
-    text = text.replace(/```[\s\S]*?```/g, (m) => hold(m));
-  text = text.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, (m) => hold(m));
-  text = replaceIllustrations(text, hold);
-  if (options.protectHtml) {
-    text = text.replace(/<!--[\s\S]*?-->/g, (m) => hold(m));
-    text = text.replace(/<\/?[A-Za-z][\w:.-]*(?:\s+(?:"[^"]*"|'[^']*'|[^'">\s/]+|\/(?!>))*)*\s*\/?>/g, (m) => hold(m));
+  let from = 0;
+  while (paragraph.length - from > limit) {
+    const cut = findCut(paragraph, from, limit);
+    pieces.push(paragraph.slice(from, cut));
+    from = cut;
+    while (from < paragraph.length && /\s/.test(paragraph[from]))
+      from++;
   }
-  text = text.replace(/\{\{[\s\S]*?\}\}/g, (m) => hold(m));
-  return { text, pieces };
+  pieces.push(paragraph.slice(from));
+  return pieces;
 }
-function restore(text, pieces) {
-  return text.replace(MARKER, (m, n) => pieces[Number(n) - 1] ?? m);
+function splitForTranslation(text, limit = TRANSLATION_CHUNK_CHARS) {
+  const max = Math.max(1, Math.floor(limit));
+  const pieces = String(text).replace(/\r\n?/g, `
+`).split(/\n[ \t]*\n/).flatMap((paragraph) => paragraph.length > max ? cutParagraph(paragraph, max) : [paragraph]);
+  const parts = [];
+  for (const raw of pieces) {
+    const piece = raw.trim();
+    if (!piece)
+      continue;
+    const last = parts.length - 1;
+    if (last >= 0 && parts[last].length + 2 + piece.length <= max)
+      parts[last] += `
+
+${piece}`;
+    else
+      parts.push(piece);
+  }
+  return parts;
 }
-var ExcludeRuleError, MARKER, MARKER_INSTRUCTION, VOID_TAGS, EMPHASIS_TAGS, TAG_SCAN;
-var init_protect = __esm(() => {
-  init_illustrations();
-  ExcludeRuleError = class ExcludeRuleError extends Error {
-    constructor(message) {
-      super(message);
-      this.name = "ExcludeRuleError";
-    }
-  };
-  MARKER = /\u27E6\s*(\d+)\s*\u27E7/g;
-  MARKER_INSTRUCTION = "The text contains placeholder tokens such as \u27E61\u27E7. Each one stands for markup or content that must stay untranslated. " + "Copy every token exactly as written, keep each one in the same place relative to the surrounding text, " + "and never add, remove, renumber, translate or explain them.";
-  VOID_TAGS = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
-  EMPHASIS_TAGS = new Set(["strong", "em"]);
-  TAG_SCAN = /<!--[\s\S]*?(?:-->|$)|```[^\n]*\n[\s\S]*?(?:```|$)|~~~[^\n]*\n[\s\S]*?(?:~~~|$)|`[^`\n]+`|<\/?([a-z_][\w-]*)(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\s*\/?>/gi;
+var TRANSLATION_CHUNK_CHARS = 3200, SENTENCE_BREAK;
+var init_chunk = __esm(() => {
+  SENTENCE_BREAK = /[.!?\u2026]+["'\u201D\u2019\u300D\u300F)\]]*(?=\s)|[\u3002\uFF01\uFF1F]+["'\u201D\u2019\u300D\u300F)\]]*/g;
 });
+
+// src/translate/clean-reply.ts
+function cleanReply(text) {
+  return text.replace(/^(?:\s*\[\s*(?:Text to Translate|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+/i, "").replace(/(?:\s*\[\s*(?:End Text|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+$/i, "");
+}
 
 // src/vendor/tt-1.8.0/prompts.ts
 var MARINARA_TRANSLATION_GENERAL_PROMPTS, MARINARA_TRANSLATION_LITERARY_PROMPTS, MARINARA_TRANSLATION_BILINGUAL_PROMPTS, MARINARA_TRANSLATION_PARAPHRASE_PROMPTS, MARINARA_TRANSLATION_SOURCE_STYLE_PROMPTS, MARINARA_TRANSLATION_INPUT_PROMPTS, MARINARA_TRANSLATION_REFERENCE_PROMPTS2, MARINARA_TRANSLATION_REFERENCE_RENDERERS2;
@@ -2810,6 +2734,262 @@ Dialogue the model already wrote (keep as is):
   ].map((id, index) => [id, index]));
 });
 
+// src/presets/catalog.ts
+var init_catalog2 = __esm(() => {
+  init_catalog();
+});
+
+// src/uuid.ts
+function newId(ctx) {
+  if (typeof ctx?.uuid?.v4 === "function")
+    return ctx.uuid.v4();
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = bytes[6] & 15 | 64;
+  bytes[8] = bytes[8] & 63 | 128;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// src/bundles.ts
+function effectiveGuides(store, settings) {
+  const bundle = store.userBundles.find((b) => b.id === settings.bundleId);
+  if (!bundle)
+    return { glossary: settings.glossary, freeContext: settings.freeContext, incomingVoicePrompt: settings.incomingVoicePrompt };
+  const roomTerms = new Set(parseGlossary(settings.glossary).map((p) => p.left));
+  const glossary = [
+    ...parseGlossary(bundle.glossary).filter((p) => !roomTerms.has(p.left)),
+    ...parseGlossary(settings.glossary)
+  ].map((p) => `${p.left} = ${p.right}`).join(`
+`);
+  const join = (base, room) => [base.trim(), room.trim()].filter(Boolean).join(`
+
+`);
+  return {
+    glossary,
+    freeContext: join(bundle.freeContext, settings.freeContext),
+    incomingVoicePrompt: join(bundle.incomingVoicePrompt, settings.incomingVoicePrompt)
+  };
+}
+function newBundleId(ctx) {
+  return `bundle-${newId(ctx)}`;
+}
+function saveBundle(store, value) {
+  if (!value || typeof value.name !== "string" || !value.name.trim())
+    throw new Error("\uBB36\uC74C \uC774\uB984\uC744 \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
+  const existing = store.userBundles.findIndex((b) => b.id === value.id);
+  let id = existing >= 0 ? store.userBundles[existing].id : newBundleId();
+  while (existing < 0 && store.userBundles.some((b) => b.id === id))
+    id = newBundleId();
+  const bundle = {
+    id,
+    name: value.name.trim(),
+    glossary: typeof value.glossary === "string" ? value.glossary : "",
+    freeContext: typeof value.freeContext === "string" ? value.freeContext : "",
+    incomingVoicePrompt: typeof value.incomingVoicePrompt === "string" ? value.incomingVoicePrompt : ""
+  };
+  if (existing >= 0)
+    store.userBundles[existing] = bundle;
+  else
+    store.userBundles.push(bundle);
+  return bundle;
+}
+function reapplyBundleVoice(store, tt, bundle, oldPrompt) {
+  const out = [];
+  const chats = tt.config?.chats;
+  if (!chats)
+    return out;
+  const next = bundle.incomingVoicePrompt;
+  for (const [chatId, room] of Object.entries(store.chats)) {
+    if (room.voiceFrom !== bundle.id)
+      continue;
+    const scope = chats[chatId];
+    if (!scope)
+      continue;
+    const value = typeof scope.incomingVoicePrompt === "string" ? scope.incomingVoicePrompt : "";
+    const enabled = scope.incomingVoiceEnabled === true;
+    if (next.trim()) {
+      if (!room.voiceBackupSaved) {
+        room.voiceBackupSaved = true;
+        room.voiceBackupPrompt = value;
+        room.voiceBackupEnabled = enabled;
+      } else if (value !== oldPrompt)
+        continue;
+      scope.incomingVoicePrompt = next;
+      scope.incomingVoiceEnabled = true;
+      out.push({ chatId, from: value, prompt: next, enabled: true });
+    } else if (room.voiceBackupSaved && value === oldPrompt) {
+      scope.incomingVoicePrompt = room.voiceBackupPrompt;
+      scope.incomingVoiceEnabled = room.voiceBackupEnabled;
+      out.push({ chatId, from: value, prompt: room.voiceBackupPrompt, enabled: room.voiceBackupEnabled });
+      room.voiceBackupSaved = false;
+      room.voiceBackupPrompt = "";
+      room.voiceBackupEnabled = false;
+    }
+  }
+  return out;
+}
+function applyRebases(config, rebases) {
+  const left = [];
+  for (const r of rebases) {
+    const scope = config?.chats?.[r.chatId];
+    if (!scope) {
+      left.push(r);
+      continue;
+    }
+    if (scope.incomingVoicePrompt === r.from) {
+      scope.incomingVoicePrompt = r.prompt;
+      scope.incomingVoiceEnabled = r.enabled;
+    }
+  }
+  return left;
+}
+function deleteBundle(store, id) {
+  store.userBundles = store.userBundles.filter((b) => b.id !== id);
+  for (const settings of [store.defaults, ...Object.values(store.chats)]) {
+    if (settings.bundleId === id)
+      settings.bundleId = "";
+  }
+}
+var init_bundles = () => {};
+
+// src/translate/protect.ts
+function parseTags(raw) {
+  const names = String(raw ?? "").split(/[,\s]+/).filter(Boolean).map((t) => t.replace(/^<\/?|\/?\s*>$/g, "").toLowerCase());
+  const bad = names.find((n) => !/^[a-z_][a-z0-9_-]*$/.test(n));
+  if (bad !== undefined)
+    throw new ExcludeRuleError(`\uD0DC\uADF8 \uC774\uB984 "${bad}" \uB97C \uC4F8 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4. \uC601\uBB38, \uC22B\uC790, \uD558\uC774\uD508, \uC5B8\uB354\uBC14\uB9CC \uC4F8 \uC218 \uC788\uC2B5\uB2C8\uB2E4.`);
+  return [...new Set(names)];
+}
+function lenientTags(raw) {
+  const out = [];
+  for (const piece of String(raw ?? "").split(/[,\s]+/).filter(Boolean)) {
+    try {
+      out.push(...parseTags(piece));
+    } catch {}
+  }
+  return [...new Set(out)];
+}
+function protectElements(text, names, hold) {
+  const wanted = new Set(names.filter((n) => !EMPHASIS_TAGS.has(n) && !VOID_TAGS.has(n)));
+  if (!wanted.size)
+    return text;
+  const matches = [...text.matchAll(TAG_SCAN)];
+  let out = "";
+  let cursor = 0;
+  for (let i = 0;i < matches.length; i++) {
+    const m = matches[i];
+    const name = m[1]?.toLowerCase();
+    if (m.index < cursor || !name || !wanted.has(name) || m[0].startsWith("</") || m[0].endsWith("/>"))
+      continue;
+    let end = text.length;
+    let depth = 1;
+    for (let j = i + 1;j < matches.length; j++) {
+      const n = matches[j];
+      if (n[1]?.toLowerCase() !== name)
+        continue;
+      if (n[0].startsWith("</"))
+        depth--;
+      else if (!n[0].endsWith("/>"))
+        depth++;
+      if (!depth) {
+        end = n.index + n[0].length;
+        i = j;
+        break;
+      }
+    }
+    out += text.slice(cursor, m.index) + hold(text.slice(m.index, end));
+    cursor = end;
+  }
+  return out + text.slice(cursor);
+}
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function parseExcludeRules(raw) {
+  const out = [];
+  raw.split(/\r?\n/).forEach((line, index) => {
+    const rule = line.trim();
+    if (!rule || rule.startsWith("#"))
+      return;
+    const where = `\uC81C\uC678 \uADDC\uCE59 ${index + 1}\uBC88\uC9F8 \uC904`;
+    const tag = /^<\s*([A-Za-z][\w:.-]*)\s*\/?>$/.exec(rule);
+    if (tag) {
+      const name = escapeRegExp(tag[1]);
+      out.push(new RegExp(`<${name}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${name}\\s*>|<${name}(?:\\s[^>]*)?\\/>`, "gi"));
+      return;
+    }
+    const re = /^\/(.+)\/([a-z]*)$/s.exec(rule);
+    if (re) {
+      let flags = re[2];
+      if (/[^gimsuy]/.test(flags))
+        throw new ExcludeRuleError(`${where}: \uC815\uADDC\uC2DD \uD50C\uB798\uADF8 "${flags}" \uB294 \uC4F8 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.`);
+      if (!flags.includes("g"))
+        flags += "g";
+      try {
+        const r = new RegExp(re[1], flags);
+        if (r.test(""))
+          throw new ExcludeRuleError(`${where}: \uBE48 \uBB38\uC790\uC5F4\uACFC \uC77C\uCE58\uD558\uB294 \uC815\uADDC\uC2DD\uC740 \uC4F8 \uC218 \uC5C6\uC2B5\uB2C8\uB2E4.`);
+        r.lastIndex = 0;
+        out.push(r);
+      } catch (e) {
+        if (e instanceof ExcludeRuleError)
+          throw e;
+        throw new ExcludeRuleError(`${where}: \uC815\uADDC\uC2DD \uC624\uB958 (${e.message})`);
+      }
+      return;
+    }
+    const range = rule.split(" ... ");
+    if (range.length === 2 && range[0].trim() && range[1].trim()) {
+      out.push(new RegExp(`${escapeRegExp(range[0].trim())}[\\s\\S]*?${escapeRegExp(range[1].trim())}`, "g"));
+      return;
+    }
+    throw new ExcludeRuleError(`${where}: "${rule}" \uB97C \uC774\uD574\uD558\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. /\uC815\uADDC\uC2DD/, \uC2DC\uC791 ... \uB05D \uC911 \uD558\uB098\uB85C \uC801\uC5B4 \uC8FC\uC138\uC694.`);
+  });
+  return out;
+}
+function protect(source, options) {
+  const pieces = [];
+  const hold = (piece) => {
+    pieces.push(piece.replace(MARKER, (m, n) => pieces[Number(n) - 1] ?? m));
+    return `\u27E6${pieces.length}\u27E7`;
+  };
+  let text = source.replace(MARKER, (m) => {
+    pieces.push(m);
+    return `\u27E6${pieces.length}\u27E7`;
+  });
+  for (const rule of parseExcludeRules(options.excludeRules))
+    text = text.replace(rule, (m) => hold(m));
+  text = protectElements(text, lenientTags(options.excludeTags ?? ""), hold);
+  if (options.protectCode)
+    text = text.replace(/```[\s\S]*?```/g, (m) => hold(m));
+  text = text.replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, (m) => hold(m));
+  text = replaceIllustrations(text, hold);
+  if (options.protectHtml) {
+    text = text.replace(/<!--[\s\S]*?-->/g, (m) => hold(m));
+    text = text.replace(/<\/?[A-Za-z][\w:.-]*(?:\s+(?:"[^"]*"|'[^']*'|[^'">\s/]+|\/(?!>))*)*\s*\/?>/g, (m) => hold(m));
+  }
+  text = text.replace(/\{\{[\s\S]*?\}\}/g, (m) => hold(m));
+  return { text, pieces };
+}
+function restore(text, pieces) {
+  return text.replace(MARKER, (m, n) => pieces[Number(n) - 1] ?? m);
+}
+var ExcludeRuleError, MARKER, MARKER_INSTRUCTION, VOID_TAGS, EMPHASIS_TAGS, TAG_SCAN;
+var init_protect = __esm(() => {
+  init_illustrations();
+  ExcludeRuleError = class ExcludeRuleError extends Error {
+    constructor(message) {
+      super(message);
+      this.name = "ExcludeRuleError";
+    }
+  };
+  MARKER = /\u27E6\s*(\d+)\s*\u27E7/g;
+  MARKER_INSTRUCTION = "The text contains placeholder tokens such as \u27E61\u27E7. Each one stands for markup or content that must stay untranslated. " + "Copy every token exactly as written, keep each one in the same place relative to the surrounding text, " + "and never add, remove, renumber, translate or explain them.";
+  VOID_TAGS = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
+  EMPHASIS_TAGS = new Set(["strong", "em"]);
+  TAG_SCAN = /<!--[\s\S]*?(?:-->|$)|```[^\n]*\n[\s\S]*?(?:```|$)|~~~[^\n]*\n[\s\S]*?(?:~~~|$)|`[^`\n]+`|<\/?([a-z_][\w-]*)(?:\s+(?:[^<>"']|"[^"]*"|'[^']*')*)?\s*\/?>/gi;
+});
+
 // src/vendor/tt-1.8.0/assembly.ts
 function createAssembly(host) {
   const { currentScope, storedConfig, paragraph } = host;
@@ -3177,186 +3357,6 @@ var init_shared = __esm(() => {
     contextMessageCount: 3
   };
 });
-
-// src/translate/chunk.ts
-function findCut(text, from, limit) {
-  const end = from + limit;
-  const span = text.slice(from, end + 1);
-  let best = -1;
-  for (const m of span.matchAll(SENTENCE_BREAK)) {
-    const at = m.index + m[0].length;
-    if (at <= limit)
-      best = Math.max(best, at);
-  }
-  const newline = span.lastIndexOf(`
-`, limit);
-  if (newline > 0)
-    best = Math.max(best, newline);
-  if (best <= 0) {
-    for (let i = Math.min(limit, span.length - 1);i > 0; i--) {
-      if (/\s/.test(span[i])) {
-        best = i;
-        break;
-      }
-    }
-  }
-  let cut = best > 0 ? from + best : end;
-  const open = text.lastIndexOf("\u27E6", cut - 1);
-  if (open >= from) {
-    const close = text.indexOf("\u27E7", open);
-    if (close >= cut)
-      cut = open > from ? open : close + 1;
-  }
-  return cut;
-}
-function cutParagraph(paragraph, limit) {
-  const pieces = [];
-  let from = 0;
-  while (paragraph.length - from > limit) {
-    const cut = findCut(paragraph, from, limit);
-    pieces.push(paragraph.slice(from, cut));
-    from = cut;
-    while (from < paragraph.length && /\s/.test(paragraph[from]))
-      from++;
-  }
-  pieces.push(paragraph.slice(from));
-  return pieces;
-}
-function splitForTranslation(text, limit = TRANSLATION_CHUNK_CHARS) {
-  const max = Math.max(1, Math.floor(limit));
-  const pieces = String(text).replace(/\r\n?/g, `
-`).split(/\n[ \t]*\n/).flatMap((paragraph) => paragraph.length > max ? cutParagraph(paragraph, max) : [paragraph]);
-  const parts = [];
-  for (const raw of pieces) {
-    const piece = raw.trim();
-    if (!piece)
-      continue;
-    const last = parts.length - 1;
-    if (last >= 0 && parts[last].length + 2 + piece.length <= max)
-      parts[last] += `
-
-${piece}`;
-    else
-      parts.push(piece);
-  }
-  return parts;
-}
-var TRANSLATION_CHUNK_CHARS = 3200, SENTENCE_BREAK;
-var init_chunk = __esm(() => {
-  SENTENCE_BREAK = /[.!?\u2026]+["'\u201D\u2019\u300D\u300F)\]]*(?=\s)|[\u3002\uFF01\uFF1F]+["'\u201D\u2019\u300D\u300F)\]]*/g;
-});
-
-// src/translate/clean-reply.ts
-function cleanReply(text) {
-  return text.replace(/^(?:\s*\[\s*(?:Text to Translate|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+/i, "").replace(/(?:\s*\[\s*(?:End Text|Previous Context\s*\u2014\s*Reference Only)\s*\]\s*)+$/i, "");
-}
-
-// src/presets/catalog.ts
-var init_catalog2 = __esm(() => {
-  init_catalog();
-});
-
-// src/bundles.ts
-function effectiveGuides(store, settings) {
-  const bundle = store.userBundles.find((b) => b.id === settings.bundleId);
-  if (!bundle)
-    return { glossary: settings.glossary, freeContext: settings.freeContext, incomingVoicePrompt: settings.incomingVoicePrompt };
-  const roomTerms = new Set(parseGlossary(settings.glossary).map((p) => p.left));
-  const glossary = [
-    ...parseGlossary(bundle.glossary).filter((p) => !roomTerms.has(p.left)),
-    ...parseGlossary(settings.glossary)
-  ].map((p) => `${p.left} = ${p.right}`).join(`
-`);
-  const join = (base, room) => [base.trim(), room.trim()].filter(Boolean).join(`
-
-`);
-  return {
-    glossary,
-    freeContext: join(bundle.freeContext, settings.freeContext),
-    incomingVoicePrompt: join(bundle.incomingVoicePrompt, settings.incomingVoicePrompt)
-  };
-}
-function newBundleId(ctx) {
-  return `bundle-${newId(ctx)}`;
-}
-function saveBundle(store, value) {
-  if (!value || typeof value.name !== "string" || !value.name.trim())
-    throw new Error("\uBB36\uC74C \uC774\uB984\uC744 \uC785\uB825\uD574 \uC8FC\uC138\uC694.");
-  const existing = store.userBundles.findIndex((b) => b.id === value.id);
-  let id = existing >= 0 ? store.userBundles[existing].id : newBundleId();
-  while (existing < 0 && store.userBundles.some((b) => b.id === id))
-    id = newBundleId();
-  const bundle = {
-    id,
-    name: value.name.trim(),
-    glossary: typeof value.glossary === "string" ? value.glossary : "",
-    freeContext: typeof value.freeContext === "string" ? value.freeContext : "",
-    incomingVoicePrompt: typeof value.incomingVoicePrompt === "string" ? value.incomingVoicePrompt : ""
-  };
-  if (existing >= 0)
-    store.userBundles[existing] = bundle;
-  else
-    store.userBundles.push(bundle);
-  return bundle;
-}
-function reapplyBundleVoice(store, tt, bundle, oldPrompt) {
-  const out = [];
-  const chats = tt.config?.chats;
-  if (!chats)
-    return out;
-  const next = bundle.incomingVoicePrompt;
-  for (const [chatId, room] of Object.entries(store.chats)) {
-    if (room.voiceFrom !== bundle.id)
-      continue;
-    const scope = chats[chatId];
-    if (!scope)
-      continue;
-    const value = typeof scope.incomingVoicePrompt === "string" ? scope.incomingVoicePrompt : "";
-    const enabled = scope.incomingVoiceEnabled === true;
-    if (next.trim()) {
-      if (!room.voiceBackupSaved) {
-        room.voiceBackupSaved = true;
-        room.voiceBackupPrompt = value;
-        room.voiceBackupEnabled = enabled;
-      } else if (value !== oldPrompt)
-        continue;
-      scope.incomingVoicePrompt = next;
-      scope.incomingVoiceEnabled = true;
-      out.push({ chatId, from: value, prompt: next, enabled: true });
-    } else if (room.voiceBackupSaved && value === oldPrompt) {
-      scope.incomingVoicePrompt = room.voiceBackupPrompt;
-      scope.incomingVoiceEnabled = room.voiceBackupEnabled;
-      out.push({ chatId, from: value, prompt: room.voiceBackupPrompt, enabled: room.voiceBackupEnabled });
-      room.voiceBackupSaved = false;
-      room.voiceBackupPrompt = "";
-      room.voiceBackupEnabled = false;
-    }
-  }
-  return out;
-}
-function applyRebases(config, rebases) {
-  const left = [];
-  for (const r of rebases) {
-    const scope = config?.chats?.[r.chatId];
-    if (!scope) {
-      left.push(r);
-      continue;
-    }
-    if (scope.incomingVoicePrompt === r.from) {
-      scope.incomingVoicePrompt = r.prompt;
-      scope.incomingVoiceEnabled = r.enabled;
-    }
-  }
-  return left;
-}
-function deleteBundle(store, id) {
-  store.userBundles = store.userBundles.filter((b) => b.id !== id);
-  for (const settings of [store.defaults, ...Object.values(store.chats)]) {
-    if (settings.bundleId === id)
-      settings.bundleId = "";
-  }
-}
-var init_bundles = () => {};
 
 // src/translate/prompt.ts
 var pure, glossarySection, escapeContextValue, LIVE_PROMPT_PRESET_IDS;
@@ -4212,6 +4212,19 @@ async function auditLegacy(port, chat, settings, uid) {
   }
   return report;
 }
+function legacyMissing(message, settings, pending) {
+  const tt = message.metadata.st_translator_tt;
+  const old = object(tt) && tt[String(message.swipeIndex ?? 0)];
+  if (!object(old) || !object(old.map))
+    return 0;
+  const keys = new Set(Object.keys(old.map).filter((key) => typeof old.map[key] === "string" && old.map[key].trim()));
+  return planSource(message.content, settings.rules).units.filter((unit) => {
+    if (!pending.includes(unit.id) || unit.kind !== "text")
+      return false;
+    const ledger = legacyInline(unit.source);
+    return keys.has(blockKey(unit.source)) || !!ledger && keys.has(blockKey(ledger.visible));
+  }).length;
+}
 var object = (value) => !!value && typeof value === "object" && !Array.isArray(value), result = (kind, reason) => ({ kind, reasons: [reason] });
 var init_migration = __esm(() => {
   init_shared();
@@ -4222,6 +4235,156 @@ var init_migration = __esm(() => {
   init_units();
   init_records();
 });
+
+// src/host/bulk.ts
+class BulkTranslation {
+  options;
+  active = new Map;
+  constructor(options) {
+    this.options = options;
+  }
+  cancel(chat, uid) {
+    this.active.get(JSON.stringify([uid, chat]))?.abort();
+  }
+  cancelUser(uid) {
+    for (const [key, abort] of this.active)
+      if (JSON.parse(key)[0] === (uid ?? null))
+        abort.abort();
+  }
+  async run(chat, cards, uid) {
+    const key = JSON.stringify([uid, chat]);
+    if (this.active.has(key))
+      throw new Error("\uC774\uBBF8 \uC77C\uAD04 \uBC88\uC5ED \uC911\uC785\uB2C8\uB2E4.");
+    const abort = new AbortController;
+    this.active.set(key, abort);
+    const o = this.options, progress = { total: 0, processed: 0, done: 0, partial: 0, failed: 0, skipped: 0, stopped: false };
+    const allowed = async () => !abort.signal.aborted && await o.allowed(chat, uid);
+    try {
+      if (!await allowed())
+        throw new Error("\uC0DD\uC131 \uC885\uB8CC \uB4A4 \uC0C8 \uC5D4\uC9C4 \uC124\uC815\uC744 \uD655\uC778\uD574 \uC8FC\uC138\uC694.");
+      const rows = await o.recent(chat, uid), mode = await o.mode(chat, uid);
+      for (const row of rows)
+        o.service.observe(row, uid);
+      progress.total = rows.length;
+      o.progress({ ...progress }, uid, chat);
+      for (const row of rows) {
+        if (!await allowed()) {
+          progress.stopped = true;
+          break;
+        }
+        if (row.chatId !== chat || !row.content.trim() || row.hidden || row.role && !["user", "assistant", "narrator"].includes(row.role)) {
+          progress.skipped++;
+          progress.processed++;
+          continue;
+        }
+        try {
+          const settings = await o.settings(chat, row.id, uid);
+          if ((await o.service.read(chat, row.id, settings, mode, uid)).source !== row.content) {
+            progress.skipped++;
+            progress.processed++;
+            continue;
+          }
+          await o.service.migrateForRender(chat, row.id, settings, uid, allowed, true);
+          let view = await o.service.read(chat, row.id, settings, mode, uid);
+          const batch = cards.find((c) => c.id === row.id && c.source === row.content)?.cards ?? [];
+          const cardTexts = await o.cardsEnabled(uid) ? batch : [];
+          const cardMissing = () => cardTexts.flat().filter((text) => view.cards?.[hashText(text)] === undefined).length;
+          if (view.original || view.translating || view.assessment.complete && !cardMissing())
+            progress.skipped++;
+          else {
+            if (!await allowed()) {
+              progress.stopped = true;
+              break;
+            }
+            if (!view.assessment.complete || view.cancelled)
+              view = await o.service.run(chat, row.id, settings, mode, abort.signal, row.content, uid, false, false, true);
+            if (cardMissing() && await allowed())
+              view = await o.service.runCards(chat, row.id, row.content, cardTexts, settings, mode, async () => await allowed() && await o.cardsEnabled(uid), uid, abort.signal);
+            if (abort.signal.aborted && view.source === row.content)
+              view = await o.service.cancel(chat, row.id, settings, mode, uid);
+            if (view.assessment.complete && !cardMissing())
+              progress.done++;
+            else if (view.assessment.translated || Object.keys(view.cards ?? {}).length)
+              progress.partial++;
+            else
+              progress.failed++;
+          }
+        } catch {
+          if (abort.signal.aborted) {
+            progress.stopped = true;
+            break;
+          }
+          progress.failed++;
+        }
+        progress.processed++;
+        o.progress({ ...progress }, uid, chat);
+      }
+      progress.stopped ||= abort.signal.aborted;
+      o.progress({ ...progress }, uid, chat);
+      return progress;
+    } finally {
+      this.active.delete(key);
+    }
+  }
+}
+
+// src/host/publication.ts
+init_engine();
+init_units();
+init_records();
+init_pub();
+function buildPubFromRecord(plan, record, language, kept = new Set, now) {
+  plan = savedPlan(plan, record);
+  const saved = reusable(plan, record);
+  const projection = { v: 1, map: {}, edited: {}, view: "", at: record.at ?? 0 };
+  const boundaries = [0, ...Array.from(plan.source.matchAll(/(?:\r\n|\n|\r)[ \t]*(?:(?:\r\n|\n|\r)[ \t]*)+/g), (m) => m.index + m[0].length), plan.source.length];
+  for (let i = 0;i < boundaries.length - 1; i++) {
+    const start = boundaries[i], end = boundaries[i + 1];
+    const source = plan.source.slice(start, end), paragraphs = contentUnits(source, kept);
+    if (paragraphs.length !== 1)
+      continue;
+    let text = "", translated = false, edited = false;
+    for (const unit of plan.units.filter((u) => u.end > start && u.start < end)) {
+      const outcome = saved.outcomes[unit.id];
+      if (unit.kind === "text" && outcome?.state === "translated" && unit.start >= start && unit.end <= end) {
+        text += outcome.text;
+        translated = true;
+        edited ||= !!outcome.edited;
+        projection.at = Math.max(projection.at, outcome.at ?? 0);
+      } else
+        text += plan.source.slice(Math.max(start, unit.start), Math.min(end, unit.end));
+    }
+    if (!translated)
+      continue;
+    const key = blockKey(paragraphs[0]);
+    projection.map[key] = text.replace(/<[^>]*>/g, (tag) => {
+      const name = /^<\/?\s*([a-z][\w:-]*)/i.exec(tag)?.[1]?.toLowerCase();
+      return name && kept.has(name) ? tag : "";
+    }).trim();
+    if (edited)
+      projection.edited[key] = 1;
+  }
+  return buildPubFromTt(plan.source, projection, language, kept, now ?? projection.at);
+}
+function publicationMetadata(message, language, kept, now) {
+  const identity = identify(message);
+  const record = identity && recordsFrom(message).entries.find((e) => sameIdentity(e.identity, identity) && e.record.source === message.content)?.record;
+  const want = record ? buildPubFromRecord(planSource(message.content, record.rules), record, record.targetLanguage ?? language, kept, now) : null;
+  const old = message.metadata.st_translator;
+  const own = old && typeof old === "object" && !Array.isArray(old) ? old : {};
+  const have = own.pub;
+  if (want && have && JSON.stringify({ ...have, at: 0 }) === JSON.stringify({ ...want, at: 0 }))
+    return message.metadata;
+  if (!want && !have)
+    return message.metadata;
+  const next = { ...own };
+  if (want) {
+    next.v ??= 1;
+    next.pub = want;
+  } else
+    delete next.pub;
+  return { ...message.metadata, st_translator: next };
+}
 
 // src/backend.ts
 init_engine();
@@ -4311,7 +4474,7 @@ function spindlePort(api, options) {
         return row;
       }
       const k = key(chat, uid);
-      if (!prepared.has(k) || loads.has(k) || id && !cache.get(k)?.has(id)) {
+      if (!prepared.has(k) && !cache.get(k)?.has(id) || loads.has(k) || id && !cache.get(k)?.has(id)) {
         let loading = loads.get(k);
         if (!loading) {
           const epoch = epochs.get(k);
@@ -4363,7 +4526,12 @@ function spindlePort(api, options) {
           if (stamp(current) !== stamp(expected))
             throw new Error("\uC774\uC804 \uD310\uC815 \uB4A4 \uC6D0\uBB38\uC774\uB098 \uBC88\uC5ED \uAE30\uB85D\uC774 \uBC14\uB00C\uC5B4 \uC800\uC7A5\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
         }
-        const metadata = { ...current.metadata, [recordKey]: value };
+        const beforePublication = JSON.stringify(current);
+        let metadata = { ...current.metadata, [recordKey]: value };
+        if (options.publication)
+          metadata = await options.publication({ ...current, metadata }, uid);
+        if (JSON.stringify(port.peek(chatId, messageId, uid)) !== beforePublication)
+          throw new Error("\uC800\uC7A5 \uC911 \uBA54\uC2DC\uC9C0\uAC00 \uBC14\uB00C\uC5C8\uC2B5\uB2C8\uB2E4.");
         await api.chat.updateMessage(chatId, messageId, { metadata });
         observe({ ...port.peek(chatId, messageId, uid) ?? current, metadata }, uid);
       });
@@ -4381,9 +4549,14 @@ function spindlePort(api, options) {
         const cached = port.peek(chat, id, uid);
         if (cached && stamp(cached) !== stamp(expected))
           throw new Error("\uADF8 \uC0AC\uC774 \uBA54\uC2DC\uC9C0 \uB0B4\uC6A9\uC774 \uBC14\uB00C\uC5C8\uC2B5\uB2C8\uB2E4.");
-        const metadata = { ...fresh.metadata, [RECORD_KEY]: next.metadata[RECORD_KEY] };
+        let metadata = { ...fresh.metadata, [RECORD_KEY]: next.metadata[RECORD_KEY] };
+        if (options.publication)
+          metadata = await options.publication({ ...next, metadata }, uid);
         if (signal?.aborted)
           throw new Error("\uC800\uC7A5\uC744 \uCDE8\uC18C\uD588\uC2B5\uB2C8\uB2E4.");
+        const afterPublication = port.peek(chat, id, uid);
+        if (afterPublication && stamp(afterPublication) !== stamp(expected))
+          throw new Error("\uC800\uC7A5 \uC911 \uBA54\uC2DC\uC9C0\uAC00 \uBC14\uB00C\uC5C8\uC2B5\uB2C8\uB2E4.");
         await api.chat.updateMessage(chat, id, {
           content: next.content,
           metadata,
@@ -4418,6 +4591,22 @@ function spindlePort(api, options) {
     }
   };
   return Object.assign(port, {
+    async refreshPublication(chat, id, uid) {
+      const publication = options.publication;
+      if (!publication)
+        return;
+      await enqueue(chat, id, uid, async () => {
+        const current = port.peek(chat, id, uid);
+        if (!current)
+          return;
+        const stamp = JSON.stringify(current);
+        const metadata = await publication(current, uid);
+        if (JSON.stringify(port.peek(chat, id, uid)) !== stamp || JSON.stringify(metadata) === JSON.stringify(current.metadata))
+          return;
+        await api.chat.updateMessage(chat, id, { metadata });
+        observe({ ...current, metadata }, uid);
+      });
+    },
     async recent(chat, uid) {
       const tail = typeof options.tail === "function" ? await options.tail(uid) : options.tail ?? 20;
       if (!Number.isSafeInteger(tail) || tail < 1)
@@ -4466,6 +4655,8 @@ function normalizeMessage(raw, chatId) {
     id: row.id,
     chatId,
     content: row.content,
+    role: row.role,
+    hidden: row.extra?.hiddenFromUser === true || row.extra?.commandOnly === true,
     isUser: row.is_user === true || row.role === "user",
     swipes: Array.isArray(row.swipes) && row.swipes.every((s) => typeof s === "string") ? row.swipes : undefined,
     swipeIndex: Number.isInteger(row.swipe_id) ? row.swipe_id : 0,
@@ -5133,7 +5324,7 @@ class TranslationHost {
     const message = this.current(chat, id, uid), identity = message && identify(message);
     return !!message && hasLegacy(message) && (!identity || !readRecord(message, identity));
   }
-  async migrateForRender(chat, id, settings, uid, enabled = async () => true) {
+  async migrateForRender(chat, id, settings, uid, enabled = async () => true, includeUser = false) {
     const key = keyFor(chat, id, uid);
     const pending = this.migrations.get(key);
     if (pending)
@@ -5142,7 +5333,7 @@ class TranslationHost {
       return;
     const task = Promise.resolve().then(async () => {
       const message = this.current(chat, id, uid);
-      if (!message || message.isUser)
+      if (!message || message.isUser && !includeUser)
         return;
       const stamp = migrationStamp(message, settings);
       if (this.migrationChecks.get(key)?.stamp === stamp)
@@ -5249,6 +5440,9 @@ class TranslationHost {
     const original = !!identity && recordsFrom(message).entries.find((e) => sameIdentity(e.identity, identity))?.view === "original";
     const cards = identity ? recordsFrom(message).entries.find((e) => sameIdentity(e.identity, identity) && e.record.source === message.content)?.cards : undefined;
     const display = compose(plan, record, mode, settingsSignature(settings), renderContent);
+    const missed = legacyMissing(message, settings, display.assessment.pendingIds.filter((id) => record?.outcomes[id]?.state !== "translated"));
+    if (missed && record)
+      display.status = `${missed}\uAC1C \uBB38\uB2E8\uC740 \uC61B \uBC88\uC5ED\uC744 \uC774\uC5B4\uBC1B\uC9C0 \uBABB\uD568 \xB7 \uC774\uC5B4\uC11C \uBC88\uC5ED${display.assessment.missing > missed ? ` \xB7 ${display.assessment.missing - missed}\uAC1C \uBB38\uB2E8 \uBBF8\uBC88\uC5ED` : ""}`;
     const legacyPreserved = !record && this.migrationChecks.get(keyFor(message.chatId, message.id, uid))?.result.kind === "preserved";
     return {
       chatId: message.chatId,
@@ -5297,7 +5491,7 @@ class TranslationHost {
   async read(chatId, messageId, settings, mode = "translation", uid) {
     return this.view(await this.message(chatId, messageId, uid), settings, mode, uid);
   }
-  run(chatId, messageId, settings, mode = "translation", signal, expectedSource, uid, retranslate = false, automatic = false) {
+  run(chatId, messageId, settings, mode = "translation", signal, expectedSource, uid, retranslate = false, automatic = false, includeUser = false) {
     const key = keyFor(chatId, messageId, uid);
     if (!automatic)
       this.cancelled.delete(key);
@@ -5312,7 +5506,7 @@ class TranslationHost {
       const message = await this.message(chatId, messageId, uid), identity = identify(message);
       if (automatic && this.view(message, settings, mode, uid).cancelled)
         return { ...this.view(message, settings, mode, uid), translating: false };
-      if (message.isUser && settings.direction !== "outgoing")
+      if (message.isUser && settings.direction !== "outgoing" && !includeUser)
         throw new Error("\uC2DC\uD5D8\uC6A9 \uC751\uB2F5 \uBC88\uC5ED\uC740 AI \uBA54\uC2DC\uC9C0\uB9CC \uCC98\uB9AC\uD569\uB2C8\uB2E4.");
       if (expectedSource !== undefined && message.content !== expectedSource)
         throw new Error("\uC0DD\uC131\uB41C \uC6D0\uBB38\uC774 \uBC14\uB00C\uC5B4 \uC790\uB3D9 \uBC88\uC5ED\uC744 \uC2DC\uC791\uD558\uC9C0 \uC54A\uC558\uC2B5\uB2C8\uB2E4.");
@@ -5360,9 +5554,9 @@ class TranslationHost {
   continue(chatId, messageId, settings, mode = "translation", signal, uid) {
     return this.run(chatId, messageId, settings, mode, signal, undefined, uid);
   }
-  runCards(chat, id, source, cards, settings, mode, allowed, uid) {
+  runCards(chat, id, source, cards, settings, mode, allowed, uid, signal) {
     const key = keyFor(chat, id, uid), prior = this.cardJobs.get(key), body = this.jobs.get(key);
-    const control = this.controller(key);
+    const control = this.controller(key, signal);
     const task = Promise.all([this.migrations.get(key), prior?.catch(() => {
       return;
     }), body?.catch(() => {
@@ -6189,7 +6383,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v16";
+var SELF_VERSION = "0.6.0-v17";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;
@@ -6279,6 +6473,7 @@ spindle.on("GENERATION_STARTED", (payload, uid) => {
     return;
   if (payload?.chatId) {
     generationActive.set(payload.chatId, true);
+    bulkRuntime?.cancel(payload.chatId, uid);
     stoppedRooms.delete(generationKey(uid, payload.chatId));
     if (payload.generationId)
       newestGeneration.set(generationKey(uid, payload.chatId), payload.generationId);
@@ -6308,8 +6503,16 @@ async function projectionFor(uid, chatId) {
   return { publish: await peerState() === "ok", language: settingsFor(store, chatId).myLanguage, kept: keptTagNames(cfg?.paragraph?.keepTags, store.excludeThinking) };
 }
 async function refreshPub(uid, chatId, raw) {
-  if ((await loadStore(uid)).rebuildTrial)
+  if ((await loadStore(uid)).rebuildTrial) {
+    const message = normalizeMessage(raw, chatId);
+    if (message) {
+      const { port, service } = trial();
+      if (!port.peek?.(chatId, message.id, uid))
+        service.observe(message, uid);
+      await port.refreshPublication(chatId, message.id, uid);
+    }
     return;
+  }
   if (!raw.id || typeof raw.content !== "string")
     return;
   const meta = raw.metadata ?? (isObject4(raw.extra?.spindle_metadata) ? raw.extra.spindle_metadata : undefined);
@@ -6445,6 +6648,23 @@ async function emu(uid, msg) {
       } finally {
         emuAborts.delete(msg.id);
       }
+      return;
+    }
+    if (msg.op === "rebuild.bulk" || msg.op === "rebuild.bulk.cancel") {
+      if (!(await loadStore(uid)).rebuildTrial)
+        throw new Error("\uC0C8 \uC5D4\uC9C4\uC774 \uAEBC\uC838 \uC788\uC2B5\uB2C8\uB2E4.");
+      const chat = String(msg.args[0] ?? "");
+      if (!chat || lastChat.get(userKey(uid)) && lastChat.get(userKey(uid)) !== chat)
+        throw new Error("\uD604\uC7AC \uBC29\uC744 \uC120\uD0DD\uD574 \uC8FC\uC138\uC694.");
+      if (msg.op === "rebuild.bulk.cancel") {
+        bulk().cancel(chat, uid);
+        reply({ ok: true, data: true });
+        return;
+      }
+      const cards = msg.args[1] ?? [];
+      if (!Array.isArray(cards) || !cards.every((c) => c && typeof c.id === "string" && typeof c.source === "string" && Array.isArray(c.cards) && c.cards.every((row) => Array.isArray(row) && row.every((t) => typeof t === "string"))))
+        throw new Error("\uCE74\uB4DC \uAE00\uC790\uB97C \uD655\uC778\uD574 \uC8FC\uC138\uC694.");
+      reply({ ok: true, data: await bulk().run(chat, cards, uid) });
       return;
     }
     if (msg.op === "rebuild.migration.audit") {
@@ -6621,6 +6841,7 @@ async function emu(uid, msg) {
         if (!enabled) {
           switchingOff.add(userKey(uid));
           trialRuntime?.runtime.cancelUser(uid);
+          bulkRuntime?.cancelUser(uid);
         }
         trialRuntime?.port.reset(uid);
         reply({ ok: true, data: true });
@@ -6644,8 +6865,10 @@ async function emu(uid, msg) {
         store.rebuildTail = arg.rebuildTail;
       if (Number.isSafeInteger(arg.rebuildRepairs) && arg.rebuildRepairs >= 0)
         store.rebuildRepairs = arg.rebuildRepairs;
-      if (!store.rebuildTrial)
+      if (!store.rebuildTrial) {
         trialRuntime?.runtime.cancelUser(uid);
+        bulkRuntime?.cancelUser(uid);
+      }
       trialRuntime?.port.reset(uid);
       if (typeof arg.excludeThinking === "boolean")
         store.excludeThinking = arg.excludeThinking;
@@ -6769,6 +6992,8 @@ async function handle(msg, uid) {
           h.chats.delete(msg.chatId);
       }
       hints.set(userKey(uid), h);
+      if (lastChat.get(userKey(uid)) !== msg.chatId)
+        bulkRuntime?.cancelUser(uid);
       if (msg.chatId)
         lastChat.set(userKey(uid), msg.chatId);
       if (msg.open && msg.chatId)
@@ -6874,6 +7099,12 @@ function trial() {
     return trialRuntime;
   const port = spindlePort(spindle, {
     tail: async (uid) => (await loadStore(uid)).rebuildTail ?? 20,
+    publication: async (message, uid) => {
+      if (!(await loadStore(uid)).rebuildTrial || await peerState() !== "ok")
+        return message.metadata;
+      const projection = await projectionFor(uid, message.chatId);
+      return publicationMetadata(message, projection.language, projection.kept, Date.now());
+    },
     connection: async (chatId, uid) => ({ id: effectiveConnectionId(await loadStore(uid), chatId), hint: hintFor(uid, chatId) }),
     notify: (message) => spindle.log.warn(`[translator] ${message}`)
   });
@@ -6941,3 +7172,15 @@ spindle.registerMessageContentProcessor(async (ctx) => {
     return;
   return trial().runtime.process(ctx);
 });
+var bulkRuntime;
+function bulk() {
+  return bulkRuntime ??= new BulkTranslation({
+    service: trial().service,
+    recent: (chat, uid) => trial().port.recent(chat, uid),
+    allowed: async (chat, uid) => (await loadStore(uid)).rebuildTrial === true && !generationActive.has(chat) && (!lastChat.get(userKey(uid)) || lastChat.get(userKey(uid)) === chat),
+    settings: trialRequestSettings,
+    mode: trialMode,
+    cardsEnabled: async (uid) => (await loadStore(uid)).translateCards === true,
+    progress: (progress, uid, chat) => send({ type: "rebuild_bulk_progress", chat, progress }, uid)
+  });
+}

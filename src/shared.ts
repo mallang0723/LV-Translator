@@ -420,6 +420,7 @@ export type ToBackend =
 
 // backend -> frontend
 export type ToFrontend =
+  | { type: 'rebuild_bulk_progress'; chat: string; progress: import('./host/bulk').BulkProgress }
   | { type: 'rebuild_view'; view: import('./host/service').View; reason?: import('./host/render-watch').ViewReason }
   | { type: 'rebuild_input_progress'; requestId: string; missing: number }
   | { type: 'state'; store: Store; trialFields?: TrialFields; connections: ConnectionSummary[]; /** Link with the memory extension: not installed, working, or a contract version we do not share. */ link?: 'none' | 'ok' | 'incompatible' }

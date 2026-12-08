@@ -10,6 +10,7 @@ export interface BindingOptions {
   readById?: HostPort['readById'];
   writeRecordKey?: HostPort['writeRecordKey'];
   userId?: string;
+  publication?(message: Message, uid?: string): Promise<Record<string, unknown>>;
   /** Existing adapter's ordinary tail size; configurable by the trial settings. */
   tail?: number | ((uid?: string) => Promise<number>);
   connectionId?: string;
@@ -19,7 +20,7 @@ export interface BindingOptions {
   notify(message: string): void;
 }
 /** Supported metadata merge + quiet generation; no invented capability or single-id API. */
-export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connections' | 'host'>, options: BindingOptions): HostPort & { recent(chat: string, uid?: string): Promise<Message[]>; prepare(chat: string, uid?: string): Promise<Message[]>; reset(uid?: string): void; writeLegacy(chat: string, id: string, patch: Record<string, unknown>, uid?: string): Promise<void> } {
+export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connections' | 'host'>, options: BindingOptions): HostPort & { recent(chat: string, uid?: string): Promise<Message[]>; prepare(chat: string, uid?: string): Promise<Message[]>; reset(uid?: string): void; writeLegacy(chat: string, id: string, patch: Record<string, unknown>, uid?: string): Promise<void>; refreshPublication(chat: string, id: string, uid?: string): Promise<void> } {
   if (!/^\d+\.\d+\.\d+/.test(api.host?.lumiverseVersion ?? '')) options.notify('호스트 버전을 확인하지 못했습니다. 사용 가능한 기능으로 시도합니다.');
   const cache = new Map<string, Map<string, Message>>(), loads = new Map<string, Promise<void>>(), queues = new Map<string, Promise<void>>();
   const prepared = new Set<string>(), epochs = new Map<string, number>();
@@ -41,7 +42,7 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
     async readById(chat, id, uid) {
       if (options.readById) { const row = await options.readById(chat, id, uid); if (row) observe(row, uid); return row; }
       const k = key(chat, uid);
-      if (!prepared.has(k) || loads.has(k) || (id && !cache.get(k)?.has(id))) {
+      if ((!prepared.has(k) && !cache.get(k)?.has(id)) || loads.has(k) || (id && !cache.get(k)?.has(id))) {
         let loading = loads.get(k);
         if (!loading) {
           const epoch = epochs.get(k);
@@ -71,7 +72,10 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
             m.metadata[RECORD_KEY], m.metadata.st_translator, m.metadata.st_translator_tt]);
           if (stamp(current) !== stamp(expected)) throw new Error('이전 판정 뒤 원문이나 번역 기록이 바뀌어 저장하지 않았습니다.');
         }
-        const metadata = { ...current.metadata, [recordKey]: value };
+        const beforePublication = JSON.stringify(current);
+        let metadata: Record<string, unknown> = { ...current.metadata, [recordKey]: value };
+        if (options.publication) metadata = await options.publication({ ...current, metadata }, uid);
+        if (JSON.stringify(port.peek!(chatId, messageId, uid)) !== beforePublication) throw new Error('저장 중 메시지가 바뀌었습니다.');
         await api.chat.updateMessage(chatId, messageId, { metadata });
         observe({ ...(port.peek!(chatId, messageId, uid) ?? current), metadata }, uid);
       });
@@ -88,8 +92,11 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
         if (!fresh || stamp(fresh) !== stamp(expected)) throw new Error('그 사이 메시지 내용이나 번역 기록이 바뀌었습니다. 창을 닫고 다시 열어 주세요.');
         const cached = port.peek!(chat, id, uid);
         if (cached && stamp(cached) !== stamp(expected)) throw new Error('그 사이 메시지 내용이 바뀌었습니다.');
-        const metadata = { ...fresh.metadata, [RECORD_KEY]: next.metadata[RECORD_KEY] };
+        let metadata: Record<string, unknown> = { ...fresh.metadata, [RECORD_KEY]: next.metadata[RECORD_KEY] };
+        if (options.publication) metadata = await options.publication({ ...next, metadata }, uid);
         if (signal?.aborted) throw new Error('저장을 취소했습니다.');
+        const afterPublication = port.peek!(chat, id, uid);
+        if (afterPublication && stamp(afterPublication) !== stamp(expected)) throw new Error('저장 중 메시지가 바뀌었습니다.');
         await api.chat.updateMessage(chat, id, { content: next.content, metadata,
           ...(next.swipes?.length ? { swipes: next.swipes, swipe_id: next.swipeIndex ?? 0 } : {}) });
         saved = { ...fresh, content: next.content, swipes: next.swipes, metadata };
@@ -111,6 +118,18 @@ export function spindlePort(api: Pick<SpindleAPI, 'chat' | 'generate' | 'connect
     },
   };
   return Object.assign(port, {
+    async refreshPublication(chat: string, id: string, uid?: string) {
+      const publication = options.publication;
+      if (!publication) return;
+      await enqueue(chat, id, uid, async () => {
+        const current = port.peek!(chat, id, uid); if (!current) return;
+        const stamp = JSON.stringify(current);
+        const metadata = await publication(current, uid);
+        if (JSON.stringify(port.peek!(chat, id, uid)) !== stamp || JSON.stringify(metadata) === JSON.stringify(current.metadata)) return;
+        await api.chat.updateMessage(chat, id, { metadata });
+        observe({ ...current, metadata }, uid);
+      });
+    },
     async recent(chat: string, uid?: string) {
       const tail = typeof options.tail === 'function' ? await options.tail(uid) : options.tail ?? 20;
       if (!Number.isSafeInteger(tail) || tail < 1) throw new Error('끝 메시지 조회 개수를 확인해 주세요.');
@@ -141,7 +160,7 @@ export function normalizeMessage(raw: unknown, chatId: string): Message | null {
   if (!raw || typeof raw !== 'object') return null;
   const row = raw as Record<string, any>;
   if (typeof row.id !== 'string' || typeof row.content !== 'string' || (row.chat_id && row.chat_id !== chatId)) return null;
-  return { id: row.id, chatId, content: row.content, isUser: row.is_user === true || row.role === 'user',
+  return { id: row.id, chatId, content: row.content, role: row.role, hidden: row.extra?.hiddenFromUser === true || row.extra?.commandOnly === true, isUser: row.is_user === true || row.role === 'user',
     swipes: Array.isArray(row.swipes) && row.swipes.every((s: unknown) => typeof s === 'string') ? row.swipes : undefined,
     swipeIndex: Number.isInteger(row.swipe_id) ? row.swipe_id : 0,
     swipeDates: Array.isArray(row.swipe_dates) ? row.swipe_dates : undefined,

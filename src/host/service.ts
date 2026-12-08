@@ -6,7 +6,7 @@ import { identify, sameIdentity, readRecord, upsertRecord, recordsFrom, stillExi
 import { translateCard, type CardDictionary } from './card-translation';
 import { rewriteSource } from './source-edit';
 import { newRecord } from '../core/engine';
-import { hasLegacy, migrateLegacy, migrationStamp, type MigrationResult } from './migration';
+import { legacyMissing, hasLegacy, migrateLegacy, migrationStamp, type MigrationResult } from './migration';
 
 export interface HostPort {
   /** Logical lookup, backed by a bounded tail cache on Spindle. */
@@ -59,13 +59,13 @@ export class TranslationHost {
     const message = this.current(chat, id, uid), identity = message && identify(message);
     return !!message && hasLegacy(message) && (!identity || !readRecord(message, identity));
   }
-  /** Called only from enabled render, using the existing single-message cache. */
-  async migrateForRender(chat: string, id: string, settings: Settings, uid?: string, enabled: () => Promise<boolean> = async () => true): Promise<void> {
+  /** Enabled render or explicit bulk action; reuses the bounded message cache. */
+  async migrateForRender(chat: string, id: string, settings: Settings, uid?: string, enabled: () => Promise<boolean> = async () => true, includeUser = false): Promise<void> {
     const key = keyFor(chat, id, uid);
     const pending = this.migrations.get(key); if (pending) return pending;
     if (this.jobs.has(key) || this.cardJobs.has(key) || this.actions.has(key)) return;
     const task = Promise.resolve().then(async () => {
-      const message = this.current(chat, id, uid); if (!message || message.isUser) return;
+      const message = this.current(chat, id, uid); if (!message || message.isUser && !includeUser) return;
       const stamp = migrationStamp(message, settings);
       if (this.migrationChecks.get(key)?.stamp === stamp) return;
       const identity = identify(message); if (!identity) return;
@@ -134,6 +134,8 @@ export class TranslationHost {
     const original = !!identity && recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity))?.view === 'original';
     const cards = identity ? recordsFrom(message).entries.find(e => sameIdentity(e.identity, identity) && e.record.source === message.content)?.cards : undefined;
     const display = compose(plan, record, mode, settingsSignature(settings), renderContent);
+    const missed = legacyMissing(message, settings, display.assessment.pendingIds.filter(id => record?.outcomes[id]?.state !== 'translated'));
+    if (missed && record) display.status = `${missed}개 문단은 옛 번역을 이어받지 못함 · 이어서 번역${display.assessment.missing > missed ? ` · ${display.assessment.missing - missed}개 문단 미번역` : ''}`;
     const legacyPreserved = !record && this.migrationChecks.get(keyFor(message.chatId, message.id, uid))?.result.kind === 'preserved';
     return { chatId: message.chatId, messageId: message.id, source: message.content, rendered: renderContent !== undefined,
       cancelled: this.cancelled.get(keyFor(message.chatId, message.id, uid)) === JSON.stringify([identity, message.content]) || !!identity && recordsFrom(message).entries.some(e => sameIdentity(e.identity, identity) && e.cancelled),
@@ -167,7 +169,7 @@ export class TranslationHost {
   async read(chatId: string, messageId: string, settings: Settings, mode: DisplayMode = 'translation', uid?: string): Promise<View> {
     return this.view(await this.message(chatId, messageId, uid), settings, mode, uid);
   }
-  run(chatId: string, messageId: string, settings: Settings, mode: DisplayMode = 'translation', signal?: AbortSignal, expectedSource?: string, uid?: string, retranslate = false, automatic = false): Promise<View> {
+  run(chatId: string, messageId: string, settings: Settings, mode: DisplayMode = 'translation', signal?: AbortSignal, expectedSource?: string, uid?: string, retranslate = false, automatic = false, includeUser = false): Promise<View> {
     const key = keyFor(chatId, messageId, uid);
     if (!automatic) this.cancelled.delete(key);
     const control = this.controller(key, signal); signal = control.signal;
@@ -175,7 +177,7 @@ export class TranslationHost {
     const next = Promise.all([this.migrations.get(key), prior?.catch(() => undefined), this.cardJobs.get(key)?.catch(() => undefined)]).then(async () => {
       const message = await this.message(chatId, messageId, uid), identity = identify(message);
       if (automatic && this.view(message, settings, mode, uid).cancelled) return { ...this.view(message, settings, mode, uid), translating: false };
-      if (message.isUser && settings.direction !== 'outgoing') throw new Error('시험용 응답 번역은 AI 메시지만 처리합니다.');
+      if (message.isUser && settings.direction !== 'outgoing' && !includeUser) throw new Error('시험용 응답 번역은 AI 메시지만 처리합니다.');
       // F15 was rejected: delayed generation events still must not translate a different swipe.
       if (expectedSource !== undefined && message.content !== expectedSource) throw new Error('생성된 원문이 바뀌어 자동 번역을 시작하지 않았습니다.');
       if (!identity) throw new Error('현재 스와이프를 찾지 못했습니다.');
@@ -209,9 +211,9 @@ export class TranslationHost {
     return this.run(chatId, messageId, settings, mode, signal, undefined, uid);
   }
   runCards(chat: string, id: string, source: string, cards: string[][], settings: Settings, mode: DisplayMode,
-    allowed: () => Promise<boolean>, uid?: string): Promise<View> {
+    allowed: () => Promise<boolean>, uid?: string, signal?: AbortSignal): Promise<View> {
     const key = keyFor(chat, id, uid), prior = this.cardJobs.get(key), body = this.jobs.get(key);
-    const control = this.controller(key);
+    const control = this.controller(key, signal);
     const task = Promise.all([this.migrations.get(key), prior?.catch(() => undefined), body?.catch(() => undefined)]).then(async () => {
       const message = await this.message(chat, id, uid), identity = identify(message);
       if (!identity || message.content !== source || !(await allowed())) throw new Error('카드 번역 조건이 바뀌었습니다.');

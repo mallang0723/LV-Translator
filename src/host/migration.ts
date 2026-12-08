@@ -199,3 +199,16 @@ export async function auditLegacy(port: { recent(chat: string, uid?: string): Pr
   }
   return report;
 }
+
+/** Distinguish a missing legacy translation from a paragraph that was never translated. */
+export function legacyMissing(message: Message, settings: Settings, pending: string[]): number {
+  const tt = message.metadata.st_translator_tt;
+  const old = object(tt) && tt[String(message.swipeIndex ?? 0)];
+  if (!object(old) || !object(old.map)) return 0;
+  const keys = new Set(Object.keys(old.map).filter(key => typeof old.map[key] === 'string' && old.map[key].trim()));
+  return planSource(message.content, settings.rules).units.filter(unit => {
+    if (!pending.includes(unit.id) || unit.kind !== 'text') return false;
+    const ledger = legacyInline(unit.source);
+    return keys.has(blockKey(unit.source)) || !!ledger && keys.has(blockKey(ledger.visible));
+  }).length;
+}
