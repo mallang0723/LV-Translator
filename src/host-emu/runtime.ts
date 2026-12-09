@@ -1,3 +1,4 @@
+import { connectFormSaveHooks } from './form-save-hooks';
 import { connectScanHooks } from './scan-hooks';
 import { newId, type UUIDContext } from '../uuid';
 // Runs the original Translation Tools 1.10.0 `extension.js` with build-time UUID anchors inside Lumiverse.
@@ -12,9 +13,11 @@ import { watchOnPrimary } from './on-primary';
 export const ACTIVE_CHAT_KEY = 'marinara-active-chat-id';
 export const EXTENSION_ID = 'translation-presets-glossary';
 
+export interface FormSaveSource { source: 'original-form'; switchingOff: boolean; }
+
 export interface MarinaraStorage {
   get(): Promise<{ config?: unknown; [k: string]: unknown } | null>;
-  patch(p: Record<string, unknown>): Promise<{ config?: unknown } | null>;
+  patch(p: Record<string, unknown>, source?: FormSaveSource): Promise<{ config?: unknown } | null>;
 }
 
 export interface EmuOptions {
@@ -150,7 +153,7 @@ export function runOriginal(opts: EmuOptions): EmuHandle {
     },
   };
   // The original is a script body whose free names are exactly these.
-  const run = new Function('marinara', 'window', 'document', 'localStorage', 'history', 'CSS', opts.beforeScan ? connectScanHooks(opts.source) : opts.source);
+  const run = new Function('marinara', 'window', 'document', 'localStorage', 'history', 'CSS', connectFormSaveHooks(opts.beforeScan ? connectScanHooks(opts.source) : opts.source));
   // `CSS` is passed on purpose: a host bundle may declare its own top-level `CSS` constant that would hide the platform's.
   run(marinara, win.proxy, doc, shadowStorage(opts.activeChatId), window.history, window.CSS);
   return {

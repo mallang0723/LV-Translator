@@ -20,7 +20,7 @@ test('3-3 ON 설정·옛 화면 저장은 새 파일만, OFF 전환은 옛 값 �
     expect(h.store()).toEqual(oldLv); expect(h.ttConfig()).toEqual(oldTt);
     expect(new Set(h.settingsWrites)).toEqual(new Set([SETTINGS_FILE]));
     await rpc(h, 'lv.save', [{ chatId: 'chat', settings: oldLv.defaults, rebuildTrial: false }]);
-    const off = await rpc(h, 'storage.patch', [projection.data]);
+    const off = await rpc(h, 'storage.patch', [projection.data, { source: 'original-form', switchingOff: true }]);
     expect(off.data.config.defaults.freeContext).toBe('기존 지침');
     expect(h.ttConfig()).toEqual(oldTt); expect(h.store()).toEqual(oldLv);
     expect(h.sent.findLast(m => m.type === 'state').store.rebuildTrial).toBe(false);
@@ -58,7 +58,7 @@ test('3-6 OFF→ON 재진입에서 제출한 언어 반영·별도 프리셋·�
     projection.config.presets = [{ id: 'special', name: '사용자 지침', prompt: '새 지침', replace: true }];
     await rpc(h, 'storage.patch', [projection]);
     await rpc(h, 'lv.save', [{ chatId: 'chat', rebuildTrial: false, settings: legacy.defaults }]);
-    const off = (await rpc(h, 'storage.patch', [projection])).data;
+    const off = (await rpc(h, 'storage.patch', [projection, { source: 'original-form', switchingOff: true }])).data;
     await rpc(h, 'storage.get', []);
     await rpc(h, 'lv.save', [{ chatId: 'chat', rebuildTrial: true, settings: legacy.defaults }]);
     await rpc(h, 'storage.patch', [off]);

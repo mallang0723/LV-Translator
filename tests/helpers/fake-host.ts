@@ -26,6 +26,7 @@ export async function settle() {
 
 export interface HostOptions {
   caps?: Record<string, number>;
+  settingsFiles?: Map<string, unknown>;
   store?: Partial<Store> | Record<string, unknown>;
   chatMetadata?: Record<string, unknown>;
   /** What spindle.chats.get throws when set (permission missing). */
@@ -54,11 +55,11 @@ export async function fakeHost(options: HostOptions = {}) {
   const chatId = 'chat';
   let store = normalizeStore(options.store ?? { defaults: { autoTranslate: false }, chats: { [chatId]: { autoTranslate: true } } });
   let ttConfig: Record<string, unknown> | null = options.ttConfig ? structuredClone(options.ttConfig) : null;
-  const settingsFiles = new Map<string, unknown>();
+  const settingsFiles = new Map<string, unknown>(options.settingsFiles);
   const settingsWrites: string[] = [];
   const messages: Message[] = [];
   const chats = new Map<string, Message[]>([[chatId, messages]]);
-  const counts = { fullReads: 0, tailReads: 0, writes: 0 };
+  const counts = { fullReads: 0, tailReads: 0, writes: 0, processorRegistrations: 0 };
   const readOptions: unknown[] = [];
   const updates: Array<Record<string, any>> = [];
   const sent: any[] = [];
@@ -78,7 +79,7 @@ export async function fakeHost(options: HostOptions = {}) {
   const api: Record<string, any> = {
     on(event: string, handler: (payload: any, uid: string) => void) { const list = handlers.get(event) ?? new Set(); list.add(handler); handlers.set(event, list); return () => { list.delete(handler); }; },
     onFrontendMessage(handler: typeof receive) { receive = handler; },
-    registerMessageContentProcessor(fn: typeof processor) { processor = fn; },
+    registerMessageContentProcessor(fn: typeof processor) { counts.processorRegistrations++; processor = fn; },
     sendToFrontend(payload: ToFrontend, userId: string) { expect(userId).toBe(uid); sent.push(structuredClone(payload)); },
     log: { warn(text: string) { warnings.push(text); }, error(text: string) { errors.push(text); }, info() {} },
     toast: { info() {}, warning() {}, error(text: string) { errors.push(text); } },
@@ -137,7 +138,7 @@ export async function fakeHost(options: HostOptions = {}) {
   return {
     api, chatId, uid, settingsFiles, settingsWrites, messages, sent, calls, warnings, errors, counts, readOptions, updates, rpc, chatMetadata, chats,
     event(name: string, payload: Record<string, unknown>) { handlers.get(name)?.forEach(fn => fn(structuredClone(payload), uid)); },
-    async render(message: Message) { return processor({ origin: 'render', chatId, messageId: message.id, content: message.content, isUser: message.is_user === true || message.role === 'user', userId: uid }); },
+    async render(message: Message) { return processor?.({ origin: 'render', chatId, messageId: message.id, content: message.content, isUser: message.is_user === true || message.role === 'user', userId: uid }); },
     setComplete(fn: typeof complete) { complete = fn; },
     async send(payload: ToBackend) { receive(payload, uid); await settle(); },
     async emit(payload: Record<string, unknown>) { handlers.get('GENERATION_ENDED')?.forEach(fn => fn({ generationId: 'generation', chatId, ...payload }, uid)); await settle(); },

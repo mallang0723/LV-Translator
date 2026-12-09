@@ -118,6 +118,7 @@ const ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke
 export function setup(ctx: SpindleFrontendContext) {
   let store: Store | null = null;
   let trialFields: TrialFields | undefined;
+  let processorRestartRequired = false;
   let connections: ConnectionSummary[] = [];
   let link: 'none' | 'ok' | 'incompatible' = 'none';
   let chatId: string | null = null;
@@ -213,7 +214,7 @@ export function setup(ctx: SpindleFrontendContext) {
   };
   const emuStorage: MarinaraStorage = {
     get: () => call('storage.get', []),
-    patch: async (p) => { const result = await call<Record<string, unknown>>('storage.patch', [p]); rebuildForm.changed(); return result; },
+    patch: async (p, source) => { const result = await call<Record<string, unknown>>('storage.patch', [p, source]); rebuildForm.changed(); return result; },
   };
   let pocket: ReturnType<typeof startPocketCards> | undefined;
   const manualCards = new Set<string>();
@@ -568,6 +569,7 @@ export function setup(ctx: SpindleFrontendContext) {
       chatKey: chatId ?? '',
       hasChat: !!chatId,
       trialFields,
+      processorRestartRequired,
       values: { rebuildTrial: store.rebuildTrial ?? false, translateCards: store.translateCards ?? false, rebuildTail: store.rebuildTail ?? 20, rebuildRepairs: store.rebuildRepairs ?? 1, connectionId, modelLanguage: s.modelLanguage, myLanguage: s.myLanguage, batchChars: s.batchChars, autoTranslate: s.autoTranslate, translateMyMessages: s.translateMyMessages, showDraftButton: s.showDraftButton, healOffscreen: s.healOffscreen, excludeThinking: store.excludeThinking, paraNoExpand: store.paraNoExpand, protectHtml: s.protectHtml, protectCode: s.protectCode, excludeRules: s.excludeRules, bundleId, voice: { from: s.voiceFrom, backupSaved: s.voiceBackupSaved, backupPrompt: s.voiceBackupPrompt, backupEnabled: s.voiceBackupEnabled } },
       connections: options,
       connectionNote: note,
@@ -633,7 +635,7 @@ export function setup(ctx: SpindleFrontendContext) {
     },
     async save(v: LvValues) {
       try {
-        if (store?.rebuildTrial) await rebuildForm.save();
+        if (store?.rebuildTrial && v.rebuildTrial) await rebuildForm.save();
         else parseExcludeRules(v.excludeRules);
       } catch (e) {
         throw new Error((store?.rebuildTrial && e instanceof Error) || e instanceof ExcludeRuleError ? e.message : '제외 규칙을 확인해 주세요.');
@@ -681,6 +683,7 @@ export function setup(ctx: SpindleFrontendContext) {
         const switched = store !== null && !!store.rebuildTrial !== !!msg.store.rebuildTrial;
         store = msg.store;
         trialFields = msg.trialFields;
+        processorRestartRequired = msg.processorRestartRequired === true;
         if (!store.rebuildTrial) { renderWatch.clear(); bulkForm.reset(); }
         connections = msg.connections;
         link = msg.link ?? 'none';

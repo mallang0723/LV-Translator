@@ -426,7 +426,7 @@ export type ToFrontend =
   | { type: 'rebuild_bulk_progress'; chat: string; progress: import('./host/bulk').BulkProgress }
   | { type: 'rebuild_view'; view: import('./host/service').View; reason?: import('./host/render-watch').ViewReason }
   | { type: 'rebuild_input_progress'; requestId: string; missing: number }
-  | { type: 'state'; store: Store; trialFields?: TrialFields; connections: ConnectionSummary[]; /** Link with the memory extension: not installed, working, or a contract version we do not share. */ link?: 'none' | 'ok' | 'incompatible' }
+  | { type: 'state'; store: Store; processorRestartRequired?: boolean; trialFields?: TrialFields; connections: ConnectionSummary[]; /** Link with the memory extension: not installed, working, or a contract version we do not share. */ link?: 'none' | 'ok' | 'incompatible' }
   | { type: 'emu_result'; id: string; ok: boolean; data?: unknown; error?: string; status?: number }
   /** A message changed (edit, swipe, new, deleted) after the page read it: the page's message cache (src/host-emu/message-cache.ts) follows. `row` is the original's message row (src/host-emu/backend-ops.ts eventRow). */
   | { type: 'msg_event'; chatId: string; kind: 'upsert'; row: unknown }

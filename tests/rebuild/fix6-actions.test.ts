@@ -64,7 +64,7 @@ test('fix6-1 부분 실패 재시도는 RPC 대기부터 숨고 완료 후에도
   } finally { release(); bridge.destroy(); f.restore(); }
 });
 
-test('fix6-4 새 엔진 스위치 행 바로 아래 별도 저장 안내', () => {
+test('fix6-4 새 엔진 스위치 아래 재시작 안내와 별도 저장 안내', () => {
   const source = readFileSync('src/host-emu/lv-form.ts', 'utf8');
-  expect(/switchRow\(cls, 'rebuildTrial'[^\n]+\}\s*<p[^>]*>새 엔진 설정은 번역 연결을 포함해 따로 저장됩니다\.<\/p>/.test(source)).toBe(true);
+  expect(/switchRow\(cls, 'rebuildTrial'[^\n]+\}\s*<p[^>]*data-lv-restart-note[^>]*>[^<]+<\/p>\s*<p[^>]*>새 엔진 설정은 번역 연결을 포함해 따로 저장됩니다\.<\/p>/.test(source)).toBe(true);
 });

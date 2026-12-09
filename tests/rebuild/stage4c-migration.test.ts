@@ -209,7 +209,7 @@ test('4c 켬 저장→표시 무효화→3/3 이어받기→점검→끔: 모델
       expect((await rpc('rebuild.migration.audit', ['chat'])).counts).toMatchObject({ migrated: 1, conflict: 0 });
       expect(JSON.stringify(h.messages)).toBe(beforeAudit); expect(h.updates).toHaveLength(writes);
       await rpc('lv.save', [{ chatId: 'chat', rebuildTrial: false }]);
-      await watch.change(false, 'chat', ['m']); expect(await renders.at(-1)).toBeUndefined();
+      await watch.change(false, 'chat', ['m']); expect(await renders.at(-1)).toEqual({ content: source });
       expect(h.calls).toHaveLength(0); expect(h.counts.fullReads).toBe(0);
       const { [RECORD_KEY]: _, ...legacy } = m.metadata; expect(JSON.stringify(legacy)).toBe(old); expect(notices).toEqual([]);
     } finally { watch.clear(); }

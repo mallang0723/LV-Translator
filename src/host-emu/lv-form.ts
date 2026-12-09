@@ -16,6 +16,7 @@ export interface LvState {
   hasChat: boolean;
   values: Omit<LvValues, 'asDefault'>;
   trialFields?: TrialFields;
+  processorRestartRequired?: boolean;
   connections: Array<[string, string]>;
   connectionNote: { text: string; kind: '' | 'warn' | 'err' };
   linkNote: string;
@@ -121,6 +122,7 @@ function build(cls: Classes, hasChat: boolean): string {
         <p class="${cls.help}">문단 번역은 문단을 묶어 한 번에 보냅니다. 숫자를 적으면 한 번에 보내는 문단의 글자 합이 그 수를 넘지 않게 나눠 번역합니다(문단 하나가 그보다 길면 그 문단만 따로 보냅니다). 비워 두면 원작이 하던 대로 합니다.</p>
         ${switchRow(cls, 'autoTranslate', 'AI 응답 자동 번역')}
         ${switchRow(cls, 'rebuildTrial', '새 번역 엔진 사용(시험용)', '기본 꺼짐. 켜면 메시지 단추·설정·입력창 번역·자동 번역과 보충을 새 경로로 처리합니다.')}
+        <p class="${cls.help}" data-lv-restart-note hidden>스트리밍 표시까지 완전히 원래대로 돌리려면 확장을 다시 시작하세요.</p>
         <p class="${cls.help}">새 엔진 설정은 번역 연결을 포함해 따로 저장됩니다.</p>
         <div data-lv-trial-fields hidden>
         ${switchRow(cls, 'translateCards', '다른 확장 카드도 번역', '기본 꺼짐. Pocket 본문·음성 대본을 생성 종료 뒤 카드당 한 번 요청합니다. 이름·시각·고정 UI는 그대로 둡니다.')}
@@ -321,6 +323,8 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
     const s = { ...state, values: { ...state.values, ...state.trialFields } };
     const section = form.querySelector('[data-lv-sections]');
     if (!section || !s.ready) return;
+    const restartNote = form.querySelector<HTMLElement>('[data-lv-restart-note]');
+    if (restartNote) restartNote.hidden = !state.processorRestartRequired || state.values.rebuildTrial === true;
     const chatChanged = chatOf.get(form) !== s.chatKey;
     chatOf.set(form, s.chatKey);
     if (chatChanged || force) dirty.set(form, false);
@@ -469,7 +473,8 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
       // Capture phase: before the original's own handler on the same form.
       form.addEventListener('submit', (event) => {
         if (bypass.has(form) || stopped) return;
-        const s = host.state();
+        const current = host.state();
+        const s = { ...current, values: { ...current.values } };
         if (!s.ready || !form.querySelector('[data-lv-sections]')) return; // nothing of ours to save: the original runs alone
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -535,10 +540,12 @@ export function mountLvForm(root: HTMLElement, host: LvHost): LvForm {
           // Only a successful ON save can vouch for the new guide store. Its schema
           // accepts an empty voice; the legacy form must not reject that saved value.
           if (s.values.rebuildTrial && values.rebuildTrial) form.setAttribute('data-rebuild-guides-saved', '');
+          if (s.values.rebuildTrial && !values.rebuildTrial) form.setAttribute('data-lv-switching-off', '');
           try {
             form.requestSubmit();
           } finally {
             form.removeAttribute('data-rebuild-guides-saved');
+            form.removeAttribute('data-lv-switching-off');
             bypass.delete(form);
           }
           if (!plan.moved.length && !plan.stayed.length && !voiceChanged) return;

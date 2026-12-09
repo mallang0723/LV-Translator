@@ -40,9 +40,9 @@ const same = (a: unknown, b: unknown): boolean => {
 export function guardStorage(inner: MarinaraStorage, ms: number = STORAGE_TIMEOUT_MS): MarinaraStorage {
   return {
     get: () => within(inner.get(), ms, '설정 읽기'),
-    async patch(p) {
+    async patch(p, source) {
       try {
-        return await within(inner.patch(p), ms, '설정 저장');
+        return await within(inner.patch(p, source), ms, '설정 저장');
       } catch (e) {
         if (!(e instanceof StorageTimeout)) throw e;
         // No answer: did the write happen anyway?

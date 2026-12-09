@@ -1,8 +1,10 @@
-# 0.6.0-v1 호스트 계약
+# 0.6.0-v2 호스트 계약
 
 새 번역 엔진은 기본 꺼짐이다. 꺼짐에서는 0.5.14의 vendor·호스트 어댑터 경로를 사용한다.
 켬에서는 메시지·입력·자동 번역·대조·수정·일괄 번역을 새 기록과 설정 저장소에 연결한다.
-원작 파일은 수정하지 않으며, UUID 호환 치환은 빌드 메모리에서만 적용한다.
+원작 파일은 수정하지 않는다. UUID 호환 치환은 빌드 메모리에서, 스캔 연결과 폼 저장 출처 전달은 실행할 메모리 사본에서 적용한다. 원작 폼의 켬→끔 저장 출처는 쓰기 큐에 넣기 전에 확정하고 해당 패치에만 전달한다.
+
+타입에 처리기 해제·확장 재시작 API가 없어 켬→끔 저장 뒤에는 스위치 아래 재시작 안내만 표시한다. 꺼진 채 재시작하면 처리기를 등록하지 않는다. 새 설정 파일이 깨져도 끔 경로는 기존 설정을 사용하며, 새 엔진 켜기 시도는 원본 파일을 보존한 채 오류를 안내한다.
 
 ## 호출과 저장
 
@@ -10,15 +12,15 @@
 |---|---|---|
 | 설정 | `userStorage.getJson/setJson`, `rebuild-settings-v1.json` | 옛 `translator.json`·`tt-config.json`은 초기값으로만 읽는다. 켬 저장과 끔 전환은 새 파일만 쓴다. |
 | 메시지 읽기 | `chat.getMessages(chatId, {tail})` | 기본 조회 개수 20. 범위 밖 메시지에 안내하며 자동으로 조회 범위를 늘리지 않는다. |
-| 기록 저장 | `chat.updateMessage(chatId, messageId, {metadata})` | 최신 metadata에 새 기록을 합친다. 옛 번역 키를 덮거나 지우지 않는다. |
+| 기록 저장 | `chat.updateMessage(chatId, messageId, {metadata})` | 이 인스턴스가 캐시한 최신 metadata에 새 기록을 합친다. 다른 탭·확장의 동시 쓰기를 원자적으로 보호하지 않는다. 옛 번역 키를 덮거나 지우지 않는다. |
 | 모델 요청 | `generate.quiet` | 연결·사용자·취소 신호를 전달한다. 프리필과 지침을 포함하며 실패 단위만 보충한다. |
 | 연결 | `connections.list(userId)` | 명시 연결→채팅→활성→기본→첫 연결 순서로 선택한다. |
-| 생성 | `GENERATION_STARTED/ENDED/STOPPED` | 자동 설정·생성 id·중지·최신 원문을 확인한다. quiet·impersonate·오류 생성은 제외한다. |
+| 생성 | `GENERATION_STARTED/ENDED/STOPPED` | 자동 설정·생성 id·중지·최신 원문을 확인한다. 새 자동 번역 대상에서 quiet·impersonate·오류 생성을 제외한다. 원작의 생성 상태 조회에는 quiet·impersonate도 기록하고 종료·중지 시 해제한다. |
 | 변경 캐시 | 메시지 수정·전송·삭제·스와이프 이벤트 | 캐시를 갱신하고 사라진 기록을 정리한다. 수정 전 스냅샷으로 새 값을 덮지 않는다. |
-| 본문 표시 | `registerMessageContentProcessor`의 `origin=render` | 저장 원문을 바꾸지 않고 표시 문자열만 합성한다. create/update/swipe에는 번역문을 반환하지 않는다. |
+| 본문 표시 | `registerMessageContentProcessor`의 `origin=render` | 끔 시작은 등록 0개, 켬에서 한 번 등록한다. 켬→끔 뒤에는 입력 그대로 통과하며 재시작 전까지 처리기 등록의 호스트 영향은 남는다. 켬에서는 저장 원문을 바꾸지 않고 표시 문자열만 합성한다. create/update/swipe에는 번역문을 반환하지 않는다. |
 | 표시 안전망 | `ctx.display.invalidate(['*'])` | 저장 후 2초 안에 실제 render를 확인하지 못했을 때 메시지당 한 번 요청한다. 계속 확인되지 않으면 새로고침을 안내한다. |
 | 프런트 상태 | emu 요청·응답, `rebuild_view` | 실제 render와 기록의 일치를 확인한 뒤 완료로 표시한다. 저장 성공만으로 표시 완료를 만들지 않는다. |
-| 기억 서재 | LV-TX v1 | 호환 peer에 번역 공개본·단어장을 제공한다. 표시 버전은 `0.6.0-v1`, 계약 버전은 1이다. |
+| 기억 서재 | LV-TX v1 | 호환 peer에 번역 공개본·단어장을 제공한다. 표시 버전은 `0.6.0-v2`, 계약 버전은 1이다. |
 
 호스트 호출 경계는 `src/host/spindle.ts`, `src/backend.ts`, `src/host-emu/backend-ops.ts`에 있다.
 설치된 `lumiverse-spindle-types`와 기존 어댑터 계약을 사용한다. 메시지 API에 지원되지 않는

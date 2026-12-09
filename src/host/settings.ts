@@ -85,7 +85,7 @@ export class SettingsRepository {
   private queue: Promise<unknown> = Promise.resolve();
   constructor(private readonly storage: GuideStorage) {}
   async existing(): Promise<EngineSettings | null> {
-    const raw = await this.storage.getJson(SETTINGS_FILE);
+    const raw = await this.storage.getJson(SETTINGS_FILE).catch(() => { throw new Error('새 번역 설정 파일을 읽지 못했습니다. 기존 값은 보존했습니다.'); });
     return raw == null ? null : decode(raw);
   }
   async read(): Promise<EngineSettings> {

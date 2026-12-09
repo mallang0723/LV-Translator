@@ -1,5 +1,5 @@
 // @bun
-// st_translator 0.6.0-v1
+// st_translator 0.6.0-v2
 var __esm = (fn, res, err) => () => {
   if (fn)
     try {
@@ -5069,7 +5069,9 @@ class SettingsRepository {
     this.storage = storage;
   }
   async existing() {
-    const raw = await this.storage.getJson(SETTINGS_FILE);
+    const raw = await this.storage.getJson(SETTINGS_FILE).catch(() => {
+      throw new Error("\uC0C8 \uBC88\uC5ED \uC124\uC815 \uD30C\uC77C\uC744 \uC77D\uC9C0 \uBABB\uD588\uC2B5\uB2C8\uB2E4. \uAE30\uC874 \uAC12\uC740 \uBCF4\uC874\uD588\uC2B5\uB2C8\uB2E4.");
+    });
     return raw == null ? null : decode(raw);
   }
   async read() {
@@ -6395,7 +6397,7 @@ var userKey = (uid) => uid ?? "";
 var stores = new Map;
 var newSettings = new Map;
 var configBaselines = new Map;
-var switchingOff = new Set;
+var processorRegistered = false;
 function settingsRepo(uid) {
   let repo = newSettings.get(userKey(uid));
   if (!repo) {
@@ -6408,10 +6410,19 @@ function settingsRepo(uid) {
   return repo;
 }
 async function loadStore(uid) {
-  const saved = await settingsRepo(uid).existing();
-  if (saved?.enabled)
+  let saved;
+  try {
+    saved = await settingsRepo(uid).existing();
+  } catch {
+    return { ...await loadLegacyStore(uid), rebuildTrial: false };
+  }
+  if (saved?.enabled) {
+    ensureContentProcessor();
     return { ...saved.lv, rebuildTrial: true };
+  }
   const legacy = await loadLegacyStore(uid);
+  if (!saved && legacy.rebuildTrial)
+    ensureContentProcessor();
   return saved ? { ...legacy, rebuildTrial: false } : legacy;
 }
 async function loadLegacyStore(uid) {
@@ -6450,12 +6461,12 @@ async function connections(uid) {
 }
 async function sendState(uid) {
   const store = await loadStore(uid);
-  const trial = (await settingsRepo(uid).existing())?.lv ?? store;
+  const trial = (await settingsRepo(uid).existing().catch(() => null))?.lv ?? store;
   const trialFields = { translateCards: trial.translateCards, rebuildTail: trial.rebuildTail, rebuildRepairs: trial.rebuildRepairs, rooms: Object.fromEntries(["", ...Object.keys(trial.chats)].map((room) => {
     const s = settingsFor(trial, room || null);
     return [room, { autoTranslate: s.autoTranslate, connectionId: s.connectionId }];
   })) };
-  send({ type: "state", store, trialFields, connections: await connections(uid), link: await peerState() }, uid);
+  send({ type: "state", store, processorRestartRequired: processorRegistered && !store.rebuildTrial, trialFields, connections: await connections(uid), link: await peerState() }, uid);
 }
 function errorText(e) {
   if (e instanceof Error && (e.name === "AbortError" || /aborted/i.test(e.message)))
@@ -6474,7 +6485,7 @@ async function readTtConfig(uid, fresh = false) {
   configCache.set(userKey(uid), { at: Date.now(), value });
   return value;
 }
-var SELF_VERSION = "0.6.0-v1";
+var SELF_VERSION = "0.6.0-v2";
 var PEER_TTL_MS = 20000;
 var peer = { at: 0, state: "none" };
 var warnedPeerDenied = false;
@@ -6561,10 +6572,11 @@ var newestGeneration = new Map;
 var pendingCollections = new Map;
 var generationKey = (uid, id) => JSON.stringify([uid, id]);
 spindle.on("GENERATION_STARTED", (payload, uid) => {
-  if (payload.generationType === "quiet" || payload.generationType === "impersonate")
+  if (payload?.chatId)
+    generationActive.set(payload.chatId, true);
+  if (payload?.generationType === "quiet" || payload?.generationType === "impersonate")
     return;
   if (payload?.chatId) {
-    generationActive.set(payload.chatId, true);
     pendingCollections.delete(generationKey(uid, payload.chatId));
     bulkRuntime?.cancel(payload.chatId, uid);
     stoppedRooms.delete(generationKey(uid, payload.chatId));
@@ -6577,7 +6589,7 @@ spindle.on("GENERATION_STOPPED", (payload, uid) => {
     generationActive.delete(payload.chatId);
     stoppedRooms.add(generationKey(uid, payload.chatId));
   }
-  if (payload.generationId)
+  if (payload?.generationId)
     stoppedGenerations.add(generationKey(uid, payload.generationId));
 });
 spindle.on("GENERATION_ENDED", (payload, uid) => {
@@ -6954,8 +6966,9 @@ async function emu(uid, msg) {
           }
           return v;
         });
-        if (!enabled) {
-          switchingOff.add(userKey(uid));
+        if (enabled)
+          ensureContentProcessor();
+        else {
           trialRuntime?.runtime.cancelUser(uid);
           bulkRuntime?.cancelUser(uid);
         }
@@ -7009,8 +7022,9 @@ async function emu(uid, msg) {
       return;
     }
     if (msg.op === "storage.patch") {
-      if (switchingOff.delete(userKey(uid))) {
-        reply({ ok: true, data: { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
+      const source = msg.args[1];
+      if (source?.source === "original-form" && source.switchingOff === true) {
+        reply({ ok: true, data: { ...await readTtConfig(uid, true), lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } });
         return;
       }
       const patchNew = async () => {
@@ -7287,11 +7301,18 @@ async function prepareTrial(chatId, uid, recover = false) {
       await trial().runtime.catchUp(chatId, latest.id, latest.content, uid);
   }
 }
-spindle.registerMessageContentProcessor(async (ctx) => {
-  if (ctx.origin !== "render" || !ctx.messageId || !(await loadStore(ctx.userId)).rebuildTrial)
+function ensureContentProcessor() {
+  if (processorRegistered)
     return;
-  return trial().runtime.process(ctx);
-});
+  spindle.registerMessageContentProcessor(async (ctx) => {
+    if (!(await loadStore(ctx.userId)).rebuildTrial)
+      return { content: ctx.content };
+    if (ctx.origin !== "render" || !ctx.messageId)
+      return;
+    return trial().runtime.process(ctx);
+  });
+  processorRegistered = true;
+}
 var bulkRuntime;
 function bulk() {
   return bulkRuntime ??= new BulkTranslation({
@@ -7304,3 +7325,4 @@ function bulk() {
     progress: (progress, uid, chat) => send({ type: "rebuild_bulk_progress", chat, progress }, uid)
   });
 }
+await loadStore(undefined);

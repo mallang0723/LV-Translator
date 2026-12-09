@@ -16,7 +16,7 @@ for (const chatId of ['chat', null]) test(`fix6-3 ${chatId ? '방' : '기본'}: 
     await rpc(h, 'lv.save', [{ chatId, rebuildTrial: true, settings: { ...screen, autoTranslate: true,
       connectionId: 'new-connection', myLanguage: 'Japanese', batchChars: 4321 }, rebuildTail: 37, rebuildRepairs: 0 }]);
     await rpc(h, 'lv.save', [{ chatId, rebuildTrial: false, settings: screen }]);
-    await rpc(h, 'storage.patch', [{}]);
+    await rpc(h, 'storage.patch', [{}, { source: 'original-form', switchingOff: true }]);
     const before = h.settingsWrites.length;
     await rpc(h, 'lv.save', [{ chatId, rebuildTrial: true, settings: screen, asDefault: true,
       connectionId: screen.connectionId, rebuildTail: oldLv.rebuildTail, rebuildRepairs: oldLv.rebuildRepairs }]);
@@ -61,7 +61,7 @@ test('fix6-3 이미 켬에서 저장한 화면 값도 즉시 반영, 첫 복사�
     await rpc(h, 'lv.save', [{ chatId: 'chat', rebuildTrial: true, settings: { ...screen, autoTranslate: false } }]);
     expect((h.settingsFiles.get(SETTINGS_FILE) as any).lv.chats.chat.autoTranslate).toBe(false);
     await rpc(h, 'lv.save', [{ chatId: 'chat', rebuildTrial: false, settings: screen }]);
-    await rpc(h, 'storage.patch', [{}]);
+    await rpc(h, 'storage.patch', [{}, { source: 'original-form', switchingOff: true }]);
     const off = h.sent.findLast(m => m.type === 'state').store;
     expect(off.defaults.connectionId).toBe('old-connection');
     expect((h.settingsFiles.get(SETTINGS_FILE) as any).lv.chats.chat.connectionId).toBe('new-connection');

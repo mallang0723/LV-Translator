@@ -47,7 +47,7 @@ const userKey = (uid: Uid) => uid ?? '';
 const stores = new Map<string, Store>();
 const newSettings = new Map<string, SettingsRepository>();
 const configBaselines = new Map<string, ReturnType<typeof legacyProjection>>();
-const switchingOff = new Set<string>();
+let processorRegistered = false;
 function settingsRepo(uid: Uid) {
   let repo = newSettings.get(userKey(uid));
   if (!repo) {
@@ -62,9 +62,14 @@ function settingsRepo(uid: Uid) {
 
 
 async function loadStore(uid: Uid): Promise<Store> {
-  const saved = await settingsRepo(uid).existing();
-  if (saved?.enabled) return { ...saved.lv, rebuildTrial: true };
+  // A damaged trial file must never block the legacy escape path. Enabling
+  // still uses the strict repository and reports the error without overwriting it.
+  let saved: EngineSettings | null;
+  try { saved = await settingsRepo(uid).existing(); }
+  catch { return { ...await loadLegacyStore(uid), rebuildTrial: false }; }
+  if (saved?.enabled) { ensureContentProcessor(); return { ...saved.lv, rebuildTrial: true }; }
   const legacy = await loadLegacyStore(uid);
+  if (!saved && legacy.rebuildTrial) ensureContentProcessor();
   return saved ? { ...legacy, rebuildTrial: false } : legacy;
 }
 async function loadLegacyStore(uid: Uid): Promise<Store> {
@@ -104,9 +109,9 @@ async function sendState(uid: Uid): Promise<void> {
   const store = await loadStore(uid);
   // Hidden ON-only fields must not be seeded from OFF defaults on every reopen.
   // Keep the active legacy store intact; this projection is only for the form.
-  const trial = (await settingsRepo(uid).existing())?.lv ?? store;
+  const trial = (await settingsRepo(uid).existing().catch(() => null))?.lv ?? store;
   const trialFields = { translateCards: trial.translateCards, rebuildTail: trial.rebuildTail, rebuildRepairs: trial.rebuildRepairs, rooms: Object.fromEntries(['', ...Object.keys(trial.chats)].map(room => { const s = settingsFor(trial, room || null); return [room, { autoTranslate: s.autoTranslate, connectionId: s.connectionId }]; })) };
-  send({ type: 'state', store, trialFields, connections: await connections(uid), link: await peerState() }, uid);
+  send({ type: 'state', store, processorRestartRequired: processorRegistered && !store.rebuildTrial, trialFields, connections: await connections(uid), link: await peerState() }, uid);
 }
 
 function errorText(e: unknown): string {
@@ -141,7 +146,7 @@ async function readTtConfig(uid: Uid, fresh = false): Promise<TtConfig> {
 
 // ---- link with the memory extension (LV-TX v1, src/adapter/contract.ts) ----
 
-const SELF_VERSION = '0.6.0-v1';
+const SELF_VERSION = '0.6.0-v2';
 const PEER_TTL_MS = 20_000;
 let peer: { at: number; state: PeerState } = { at: 0, state: 'none' };
 let warnedPeerDenied = false;
@@ -254,9 +259,10 @@ const newestGeneration = new Map<string, string>();
 const pendingCollections = new Map<string, string>();
 const generationKey = (uid: Uid, id: string | undefined) => JSON.stringify([uid, id]);
 spindle.on('GENERATION_STARTED' as never, ((payload: { chatId?: string; generationId?: string; generationType?: string }, uid?: string) => {
-  if (payload.generationType === 'quiet' || payload.generationType === 'impersonate') return;
+  // 0.5.14 records every generation before the original asks generateActive.
+  if (payload?.chatId) generationActive.set(payload.chatId, true);
+  if (payload?.generationType === 'quiet' || payload?.generationType === 'impersonate') return;
   if (payload?.chatId) {
-    generationActive.set(payload.chatId, true);
     pendingCollections.delete(generationKey(uid, payload.chatId));
     bulkRuntime?.cancel(payload.chatId, uid);
     stoppedRooms.delete(generationKey(uid, payload.chatId));
@@ -265,7 +271,7 @@ spindle.on('GENERATION_STARTED' as never, ((payload: { chatId?: string; generati
 }) as never);
 spindle.on('GENERATION_STOPPED' as never, ((payload: { chatId?: string; generationId?: string }, uid?: string) => {
   if (payload?.chatId) { generationActive.delete(payload.chatId); stoppedRooms.add(generationKey(uid, payload.chatId)); }
-  if (payload.generationId) stoppedGenerations.add(generationKey(uid, payload.generationId));
+  if (payload?.generationId) stoppedGenerations.add(generationKey(uid, payload.generationId));
 }) as never);
 spindle.on('GENERATION_ENDED' as never, ((payload: { chatId?: string; generationId?: string }, uid?: string) => {
   if (payload?.chatId) {
@@ -575,7 +581,8 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
           }
           return v;
         });
-        if (!enabled) { switchingOff.add(userKey(uid)); trialRuntime?.runtime.cancelUser(uid); bulkRuntime?.cancelUser(uid); }
+        if (enabled) ensureContentProcessor();
+        else { trialRuntime?.runtime.cancelUser(uid); bulkRuntime?.cancelUser(uid); }
         trialRuntime?.port.reset(uid);
         reply({ ok: true, data: true }); await sendState(uid); return;
       }
@@ -613,8 +620,9 @@ async function emu(uid: Uid, msg: Extract<ToBackend, { type: 'emu' }>): Promise<
       return;
     }
     if (msg.op === 'storage.patch') {
-      if (switchingOff.delete(userKey(uid))) {
-        reply({ ok: true, data: { ...await readTtConfig(uid, true), lvExcludeThinking: (await loadStore(uid)).excludeThinking } }); return;
+      const source = msg.args[1] as import('./host-emu/runtime').FormSaveSource | undefined;
+      if (source?.source === 'original-form' && source.switchingOff === true) {
+        reply({ ok: true, data: { ...await readTtConfig(uid, true), lvParaNoExpand: (await loadStore(uid)).paraNoExpand, lvExcludeThinking: (await loadStore(uid)).excludeThinking } }); return;
       }
       const patchNew = async () => {
         const value = legacyProjection(await settingsRepo(uid).patchLegacy(msg.args[0], configBaselines.get(userKey(uid))));
@@ -857,11 +865,17 @@ async function prepareTrial(chatId: string, uid?: string, recover = false) {
   }
 }
 
-// Register before the first render/hint, while keeping OFF on its existing path.
-spindle.registerMessageContentProcessor(async ctx => {
-  if (ctx.origin !== 'render' || !ctx.messageId || !(await loadStore(ctx.userId)).rebuildTrial) return;
-  return trial().runtime.process(ctx);
-});
+// The host has no processor disposer. Once enabled, OFF passes content through
+// until the worker restarts; a fresh OFF worker never registers a processor.
+function ensureContentProcessor() {
+  if (processorRegistered) return;
+  spindle.registerMessageContentProcessor(async ctx => {
+    if (!(await loadStore(ctx.userId)).rebuildTrial) return { content: ctx.content };
+    if (ctx.origin !== 'render' || !ctx.messageId) return;
+    return trial().runtime.process(ctx);
+  });
+  processorRegistered = true;
+}
 
 let bulkRuntime: BulkTranslation | undefined;
 function bulk() {
@@ -874,3 +888,6 @@ function bulk() {
     progress: (progress, uid, chat) => send({ type: 'rebuild_bulk_progress', chat, progress }, uid),
   });
 }
+
+// User-scoped storage resolves the installer when no userId is supplied.
+await loadStore(undefined);

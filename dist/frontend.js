@@ -1,4 +1,4 @@
-// st_translator 0.6.0-v1
+// st_translator 0.6.0-v2
 
 // src/host-emu/para-view.ts
 var PARA_NO_EXPAND = "lv-tr-no-expand";
@@ -53,7 +53,7 @@ function paragraphViewAdapter(inner, real = document) {
     document: doc,
     storage: {
       get: async () => seen(await inner.get()),
-      patch: async (p) => seen(await inner.patch(p))
+      patch: async (p, source) => seen(await inner.patch(p, source))
     },
     stop() {
       stopped = true;
@@ -98,10 +98,10 @@ function thinkAwareStorage(inner) {
   return {
     ...inner,
     get: async () => seen(await inner.get()),
-    patch: async (p) => {
+    patch: async (p, source) => {
       const c = p.config;
       const out = enabled && c && typeof c === "object" && c.paragraph && typeof c.paragraph === "object" && typeof c.paragraph.keepTags === "string" ? { ...p, config: { ...c, paragraph: { ...c.paragraph, keepTags: unprefix(c.paragraph.keepTags) } } } : p;
-      return seen(await inner.patch(out));
+      return seen(await inner.patch(out, source));
     }
   };
 }
@@ -237,6 +237,7 @@ function build(cls, hasChat) {
         <p class="${cls.help}">문단 번역은 문단을 묶어 한 번에 보냅니다. 숫자를 적으면 한 번에 보내는 문단의 글자 합이 그 수를 넘지 않게 나눠 번역합니다(문단 하나가 그보다 길면 그 문단만 따로 보냅니다). 비워 두면 원작이 하던 대로 합니다.</p>
         ${switchRow(cls, "autoTranslate", "AI 응답 자동 번역")}
         ${switchRow(cls, "rebuildTrial", "새 번역 엔진 사용(시험용)", "기본 꺼짐. 켜면 메시지 단추·설정·입력창 번역·자동 번역과 보충을 새 경로로 처리합니다.")}
+        <p class="${cls.help}" data-lv-restart-note hidden>스트리밍 표시까지 완전히 원래대로 돌리려면 확장을 다시 시작하세요.</p>
         <p class="${cls.help}">새 엔진 설정은 번역 연결을 포함해 따로 저장됩니다.</p>
         <div data-lv-trial-fields hidden>
         ${switchRow(cls, "translateCards", "다른 확장 카드도 번역", "기본 꺼짐. Pocket 본문·음성 대본을 생성 종료 뒤 카드당 한 번 요청합니다. 이름·시각·고정 UI는 그대로 둡니다.")}
@@ -408,6 +409,9 @@ function mountLvForm(root, host) {
     const section = form.querySelector("[data-lv-sections]");
     if (!section || !s.ready)
       return;
+    const restartNote = form.querySelector("[data-lv-restart-note]");
+    if (restartNote)
+      restartNote.hidden = !state.processorRestartRequired || state.values.rebuildTrial === true;
     const chatChanged = chatOf.get(form) !== s.chatKey;
     chatOf.set(form, s.chatKey);
     if (chatChanged || force)
@@ -564,7 +568,8 @@ function mountLvForm(root, host) {
       form.addEventListener("submit", (event) => {
         if (bypass.has(form) || stopped)
           return;
-        const s = host.state();
+        const current = host.state();
+        const s = { ...current, values: { ...current.values } };
         if (!s.ready || !form.querySelector("[data-lv-sections]"))
           return;
         event.preventDefault();
@@ -631,10 +636,13 @@ function mountLvForm(root, host) {
           bypass.add(form);
           if (s.values.rebuildTrial && values.rebuildTrial)
             form.setAttribute("data-rebuild-guides-saved", "");
+          if (s.values.rebuildTrial && !values.rebuildTrial)
+            form.setAttribute("data-lv-switching-off", "");
           try {
             form.requestSubmit();
           } finally {
             form.removeAttribute("data-rebuild-guides-saved");
+            form.removeAttribute("data-lv-switching-off");
             bypass.delete(form);
           }
           if (!plan.moved.length && !plan.stayed.length && !voiceChanged)
@@ -12033,6 +12041,48 @@ function nativePrompts(host) {
   };
 }
 
+// src/host-emu/form-save-hooks.ts
+function connectFormSaveHooks(source) {
+  if (!source.includes('form.addEventListener("submit"'))
+    return source;
+  const patches = [
+    [
+      "  function queueConfigWrite(buildNextConfig, refreshForms) {",
+      "  function queueConfigWrite(buildNextConfig, refreshForms, saveSource) {"
+    ],
+    [
+      "      const saved = await marinara.storage.patch({ config: normalized });",
+      "      const saved = await marinara.storage.patch({ config: normalized }, saveSource);"
+    ],
+    [
+      "  async function saveConfig(nextConfig) {",
+      "  async function saveConfig(nextConfig, saveSource) {"
+    ],
+    [
+      `      return next;
+    }, true);
+  }
+
+  function setStatus`,
+      `      return next;
+    }, true, saveSource);
+  }
+
+  function setStatus`
+    ],
+    [
+      "        await saveConfig(next);",
+      '        await saveConfig(next, { source: "original-form", switchingOff: form.hasAttribute("data-lv-switching-off") });'
+    ]
+  ];
+  for (const [before, after] of patches) {
+    if (source.split(before).length !== 2)
+      throw new Error("설정 저장 연결 지점을 확인하지 못했습니다.");
+    source = source.replace(before, after);
+  }
+  return source;
+}
+
 // src/host-emu/scan-hooks.ts
 function connectScanHooks(source) {
   const patches = [
@@ -12228,9 +12278,9 @@ var same = (a, b) => {
 function guardStorage(inner, ms = STORAGE_TIMEOUT_MS) {
   return {
     get: () => within(inner.get(), ms, "설정 읽기"),
-    async patch(p) {
+    async patch(p, source) {
       try {
-        return await within(inner.patch(p), ms, "설정 저장");
+        return await within(inner.patch(p, source), ms, "설정 저장");
       } catch (e) {
         if (!(e instanceof StorageTimeout))
           throw e;
@@ -12433,7 +12483,7 @@ function runOriginal(opts) {
       cleanups.push(fn);
     }
   };
-  const run = new Function("marinara", "window", "document", "localStorage", "history", "CSS", opts.beforeScan ? connectScanHooks(opts.source) : opts.source);
+  const run = new Function("marinara", "window", "document", "localStorage", "history", "CSS", connectFormSaveHooks(opts.beforeScan ? connectScanHooks(opts.source) : opts.source));
   run(marinara, win.proxy, doc, shadowStorage(opts.activeChatId), window.history, window.CSS);
   return {
     installedFetch: () => win.current(),
@@ -13052,6 +13102,7 @@ var ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="
 function setup(ctx) {
   let store = null;
   let trialFields;
+  let processorRestartRequired = false;
   let connections = [];
   let link = "none";
   let chatId = null;
@@ -13140,8 +13191,8 @@ function setup(ctx) {
   };
   const emuStorage = {
     get: () => call("storage.get", []),
-    patch: async (p) => {
-      const result = await call("storage.patch", [p]);
+    patch: async (p, source) => {
+      const result = await call("storage.patch", [p, source]);
       rebuildForm.changed();
       return result;
     }
@@ -13526,6 +13577,7 @@ function setup(ctx) {
       chatKey: chatId ?? "",
       hasChat: !!chatId,
       trialFields,
+      processorRestartRequired,
       values: { rebuildTrial: store.rebuildTrial ?? false, translateCards: store.translateCards ?? false, rebuildTail: store.rebuildTail ?? 20, rebuildRepairs: store.rebuildRepairs ?? 1, connectionId, modelLanguage: s.modelLanguage, myLanguage: s.myLanguage, batchChars: s.batchChars, autoTranslate: s.autoTranslate, translateMyMessages: s.translateMyMessages, showDraftButton: s.showDraftButton, healOffscreen: s.healOffscreen, excludeThinking: store.excludeThinking, paraNoExpand: store.paraNoExpand, protectHtml: s.protectHtml, protectCode: s.protectCode, excludeRules: s.excludeRules, bundleId, voice: { from: s.voiceFrom, backupSaved: s.voiceBackupSaved, backupPrompt: s.voiceBackupPrompt, backupEnabled: s.voiceBackupEnabled } },
       connections: options,
       connectionNote: note,
@@ -13603,7 +13655,7 @@ function setup(ctx) {
     },
     async save(v) {
       try {
-        if (store?.rebuildTrial)
+        if (store?.rebuildTrial && v.rebuildTrial)
           await rebuildForm.save();
         else
           parseExcludeRules(v.excludeRules);
@@ -13670,6 +13722,7 @@ function setup(ctx) {
         const switched = store !== null && !!store.rebuildTrial !== !!msg.store.rebuildTrial;
         store = msg.store;
         trialFields = msg.trialFields;
+        processorRestartRequired = msg.processorRestartRequired === true;
         if (!store.rebuildTrial) {
           renderWatch.clear();
           bulkForm.reset();

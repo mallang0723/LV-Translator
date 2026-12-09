@@ -53,7 +53,7 @@ export function paragraphViewAdapter(inner: MarinaraStorage, real: Document = do
     document: doc,
     storage: {
       get: async () => seen(await inner.get()),
-      patch: async (p: Record<string, unknown>) => seen(await inner.patch(p)),
+      patch: async (p, source) => seen(await inner.patch(p, source)),
     } satisfies MarinaraStorage,
     stop() { stopped = true; observer.disconnect(); wrappers.clear(); },
   };

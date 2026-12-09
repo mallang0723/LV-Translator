@@ -1,3 +1,4 @@
+import type { FormSaveSource } from '../host-emu/runtime';
 // 생각 블록 태그는 기본으로 번역 제외. 사용자 설정을 끄면 원작 목록을 그대로 사용한다.
 // The original's `keptRanges` starts an excluded range at the first listed tag it meets and ends it at the matching close tag. A thinking block
 // (`<think> ... </think>`) that merely MENTIONS a listed tag (`<tracker>`, `<prose>`) opens a range inside the thinking text that ends at the
@@ -53,7 +54,7 @@ type Result = { config?: unknown; [k: string]: unknown } | null;
  * OFF returns the original config unchanged. ON injects tags only into reads and restores an unchanged injected list on writes.
  * Form writes already contain the visible user list, including any explicitly configured thinking tags.
  */
-export function thinkAwareStorage<S extends { get(): Promise<Result>; patch(p: Record<string, unknown>): Promise<Result> }>(inner: S): S {
+export function thinkAwareStorage<S extends { get(): Promise<Result>; patch(p: Record<string, unknown>, source?: FormSaveSource): Promise<Result> }>(inner: S): S {
   let saved = '';
   let enabled = true;
   let supplied = '';
@@ -81,12 +82,12 @@ export function thinkAwareStorage<S extends { get(): Promise<Result>; patch(p: R
   return {
     ...inner,
     get: async () => seen(await inner.get()),
-    patch: async (p) => {
+    patch: async (p: Record<string, unknown>, source?: FormSaveSource) => {
       const c = p.config as Cfg | undefined;
       const out = enabled && c && typeof c === 'object' && c.paragraph && typeof c.paragraph === 'object' && typeof c.paragraph.keepTags === 'string'
         ? { ...p, config: { ...c, paragraph: { ...c.paragraph, keepTags: unprefix(c.paragraph.keepTags) } } }
         : p;
-      return seen(await inner.patch(out));
+      return seen(await inner.patch(out, source));
     },
   };
 }
